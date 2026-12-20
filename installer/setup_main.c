@@ -284,7 +284,20 @@ static void launch_installed_superfind(const wchar_t *exe_path, bool in_tray) {
     wchar_t *slash = wcsrchr(dir, L'\\');
     if (slash) *slash = L'\0';
 
-    ShellExecuteW(NULL, L"open", exe_path, in_tray ? L"--tray" : L"--show", dir, SW_SHOWNORMAL);
+    wchar_t cmd[MAX_PATH + 32];
+    _snwprintf(cmd, SW_ARRAY_LEN(cmd), L"\"%s\" %s", exe_path, in_tray ? L"--tray" : L"--show");
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si);
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        ShellExecuteW(NULL, L"open", exe_path, in_tray ? L"--tray" : L"--show", dir, SW_SHOWNORMAL);
+    }
 }
 
 static bool detect_existing_install(wchar_t *out_dir, size_t dir_cap, wchar_t *out_ver, size_t ver_cap) {
@@ -333,6 +346,13 @@ static void parse_cmdline(const wchar_t *cmd, InstallOpts *opts) {
     if (!cmd || !cmd[0]) return;
 
     if (sw_wcs_has_flag(cmd, L"/S") || sw_wcs_has_flag(cmd, L"/SILENT")) opts->silent = true;
+    if (sw_wcs_has_flag(cmd, L"/UPDATE")) {
+        /* Binary-only silent patch: preserve user's existing shortcuts, PATH & auto-start choices */
+        opts->create_start_menu = false;
+        opts->create_desktop    = false;
+        opts->add_to_path       = false;
+        opts->enable_autostart  = false;
+    }
     if (sw_wcs_has_flag(cmd, L"/NOSTART"))   opts->launch_after   = false;
     if (sw_wcs_has_flag(cmd, L"/NODESKTOP")) opts->create_desktop = false;
     if (sw_wcs_has_flag(cmd, L"/NOPATH"))    opts->add_to_path    = false;

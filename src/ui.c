@@ -13,17 +13,19 @@
 #endif
 
 #define HOTKEY_ID_GLOBAL        1
-#define TIMER_ID_SEARCH         1
-#define TIMER_ID_WATCH_SYNC     2
-#define TIMER_ID_LIVE_PULSE     3
-#define TIMER_ID_AUTO_UPDATE    4
+#define TIMER_ID_SEARCH          1
+#define TIMER_ID_WATCH_SYNC      2
+#define TIMER_ID_LIVE_PULSE      3
+#define TIMER_ID_AUTO_UPDATE     4
+#define TIMER_ID_PERIODIC_UPDATE 5
 
-#define IDC_LIST_HEADER         1090
-#define SWLVM_GETITEMCOUNT      (WM_APP + 50)
-#define WM_APP_INIT_TRAY        (WM_APP + 20)
+#define IDC_LIST_HEADER          1090
+#define SWLVM_GETITEMCOUNT       (WM_APP + 50)
+#define WM_APP_INIT_TRAY         (WM_APP + 20)
 #define WM_APP_UPDATE_CHECK_DONE (WM_APP + 21)
 #define WM_APP_UPDATE_PROGRESS   (WM_APP + 22)
 #define WM_APP_UPDATE_APPLY_DONE (WM_APP + 23)
+#define WM_APP_UPDATE_STAGED     (WM_APP + 24)
 
 /* Modern Clean Color Palette */
 #define COL_BG_HEADER           RGB(246, 248, 252)
@@ -154,6 +156,8 @@ typedef struct AppState {
     bool            comInitialized;
     UINT            livePulseMs;
     volatile LONG   updateBusy;
+    StagedUpdate    stagedUpdate;
+    bool            silentPatchLaunched;
     WNDPROC         origEditProc;
 } AppState;
 
@@ -1011,18 +1015,66 @@ static DWORD WINAPI update_check_thread_proc(LPVOID param) {
 
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
+    /* Quietly remove leftover %TEMP%\SuperFind-Update-*.exe files from prior patches */
+    updater_cleanup_temp_files();
+
     UpdateReleaseInfo *res = (UpdateReleaseInfo *)calloc(1, sizeof(UpdateReleaseInfo));
-    if (res) {
-        updater_check_latest(res, NULL);
-        res->manual_trigger = manual;
-        if (!app->hwndMain || !PostMessageW(app->hwndMain, WM_APP_UPDATE_CHECK_DONE, 0, (LPARAM)res)) {
-            free(res);
-            InterlockedExchange(&app->updateBusy, 0);
+    if (!res) {
+        InterlockedExchange(&app->updateBusy, 0);
+        return 0;
+    }
+
+    updater_check_latest(res, NULL);
+    res->manual_trigger = manual;
+
+    if (!manual) {
+        /* Silent submarine auto-patch: download + SHA-256 verify completely in background (0 popups!) */
+        if (res->status == UPDATE_STATUS_AVAILABLE && !updater_should_skip_silent_retry(res->latest_version)) {
+            StagedUpdate *st = (StagedUpdate *)calloc(1, sizeof(StagedUpdate));
+            if (st) {
+                wchar_t err_buf[256] = {0};
+                if (updater_download_and_stage(res, st, NULL, NULL, err_buf, SW_ARRAY_LEN(err_buf))) {
+                    free(res);
+                    if (!app->hwndMain || !PostMessageW(app->hwndMain, WM_APP_UPDATE_STAGED, 0, (LPARAM)st)) {
+                        free(st);
+                        InterlockedExchange(&app->updateBusy, 0);
+                    }
+                    return 0;
+                }
+                free(st);
+            }
         }
-    } else {
+        free(res);
+        InterlockedExchange(&app->updateBusy, 0);
+        return 0;
+    }
+
+    if (!app->hwndMain || !PostMessageW(app->hwndMain, WM_APP_UPDATE_CHECK_DONE, 0, (LPARAM)res)) {
+        free(res);
         InterlockedExchange(&app->updateBusy, 0);
     }
     return 0;
+}
+
+static bool apply_staged_update_silently(AppState *app, bool restart_after, bool restart_in_tray) {
+    if (!app->stagedUpdate.ready || app->silentPatchLaunched) return false;
+    wchar_t err[256] = {0};
+    if (updater_launch_staged(&app->stagedUpdate, restart_after, restart_in_tray, err, SW_ARRAY_LEN(err))) {
+        app->silentPatchLaunched = true;
+        return true;
+    }
+    /* Clear invalid staged entry so next cycle can re-download cleanly */
+    ZeroMemory(&app->stagedUpdate, sizeof(app->stagedUpdate));
+    return false;
+}
+
+static void hide_to_tray_or_apply_update(AppState *app) {
+    ShowWindow(app->hwndMain, SW_HIDE);
+    if (app->stagedUpdate.ready && !app->silentPatchLaunched) {
+        if (apply_staged_update_silently(app, true, true)) {
+            DestroyWindow(app->hwndMain);
+        }
+    }
 }
 
 static void start_update_check(AppState *app, bool manual) {
@@ -1189,6 +1241,12 @@ static bool on_settings_applied(const AppSettings *new_s, bool index_changed, vo
 
     if (autostart_diff) {
         settings_apply_autostart(app->settings.start_with_windows, app->settings.start_minimized);
+    }
+
+    if (app->settings.auto_check_updates) {
+        SetTimer(app->hwndMain, TIMER_ID_PERIODIC_UPDATE, 6u * 3600u * 1000u, NULL);
+    } else {
+        KillTimer(app->hwndMain, TIMER_ID_PERIODIC_UPDATE);
     }
 
     SetWindowPos(
@@ -2075,7 +2133,7 @@ static LRESULT CALLBACK search_edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wP
             wchar_t buf[16];
             GetWindowTextW(hwnd, buf, SW_ARRAY_LEN(buf));
             if (buf[0]) SetWindowTextW(hwnd, L"");
-            else ShowWindow(g_app.hwndMain, SW_HIDE);
+            else hide_to_tray_or_apply_update(&g_app);
             return 0;
         }
     } else if (msg == WM_CHAR) {
@@ -2284,6 +2342,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             PostMessageW(hwnd, WM_APP_INIT_TRAY, 0, 0);
             if (app->settings.auto_check_updates) {
                 SetTimer(hwnd, TIMER_ID_AUTO_UPDATE, 3000, NULL);
+                SetTimer(hwnd, TIMER_ID_PERIODIC_UPDATE, 6u * 3600u * 1000u, NULL);
             }
             SetFocus(app->hwndEdit);
             return 0;
@@ -2294,6 +2353,32 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 setup_tray_icon(app);
             }
             return 0;
+
+        case WM_APP_UPDATE_STAGED: {
+            StagedUpdate *st = (StagedUpdate *)lParam;
+            InterlockedExchange(&app->updateBusy, 0);
+            if (!st) return 0;
+            app->stagedUpdate = *st;
+            free(st);
+
+            /* If window is currently hidden in tray (not actively in use), apply silently right away! */
+            if (!IsWindowVisible(hwnd) && !app->settingsOpen) {
+                if (apply_staged_update_silently(app, true, true)) {
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+
+            /* Window is open: do NOT interrupt typing; quietly show status hint and apply when closed/hidden */
+            if (InterlockedCompareExchange(&app->isIndexing, 0, 0) == 0) {
+                wchar_t hint[160];
+                _snwprintf(hint, SW_ARRAY_LEN(hint),
+                           L"새 버전 v%s 자동 업데이트 준비됨 (창을 닫으면 자동 적용)", app->stagedUpdate.version);
+                set_indexing_status(app, hint);
+                update_status_bar(app);
+            }
+            return 0;
+        }
 
         case WM_APP_UPDATE_CHECK_DONE: {
             UpdateReleaseInfo *info = (UpdateReleaseInfo *)lParam;
@@ -2343,6 +2428,15 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 HWND owner = IsWindowVisible(hwnd) ? hwnd : NULL;
                 int ans = MessageBoxW(owner, prompt, L"SuperFind 업데이트 안내", mb_flags);
                 if (ans == IDYES) {
+                    /* If already staged & verified for this version, apply instantaneously! */
+                    if (app->stagedUpdate.ready && _wcsicmp(app->stagedUpdate.version, info->latest_version) == 0) {
+                        bool in_tray = !IsWindowVisible(hwnd);
+                        if (apply_staged_update_silently(app, true, in_tray)) {
+                            free(info);
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                    }
                     /* Keep updateBusy = 1 while download/apply runs */
                     start_update_apply(app, info);
                     free(info);
@@ -2541,7 +2635,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 case IDM_DELETE_RECYCLE: action_delete_to_recycle(app); break;
                 case IDM_EXPORT_CSV:     action_export_csv(app); break;
                 case IDM_TOGGLE_ADMIN:   action_relaunch_as_admin(app); break;
-                case IDM_HIDE_TO_TRAY:   ShowWindow(hwnd, SW_HIDE); break;
+                case IDM_HIDE_TO_TRAY:   hide_to_tray_or_apply_update(app); break;
                 case IDM_FOCUS_SEARCH:
                     SetFocus(app->hwndEdit);
                     SendMessageW(app->hwndEdit, EM_SETSEL, 0, -1);
@@ -2608,7 +2702,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             if (wParam == TIMER_ID_AUTO_UPDATE) {
                 KillTimer(hwnd, TIMER_ID_AUTO_UPDATE);
-                if (app->settings.auto_check_updates) {
+                if (app->settings.auto_check_updates && !app->stagedUpdate.ready) {
+                    start_update_check(app, false);
+                }
+                return 0;
+            }
+            if (wParam == TIMER_ID_PERIODIC_UPDATE) {
+                if (app->settings.auto_check_updates && !app->stagedUpdate.ready) {
                     start_update_check(app, false);
                 }
                 return 0;
@@ -2776,7 +2876,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_HOTKEY:
             if (wParam == HOTKEY_ID_GLOBAL) {
-                if (IsWindowVisible(hwnd) && GetForegroundWindow() == hwnd) ShowWindow(hwnd, SW_HIDE);
+                if (IsWindowVisible(hwnd) && GetForegroundWindow() == hwnd) hide_to_tray_or_apply_update(app);
                 else show_and_focus_window(app);
                 return 0;
             }
@@ -2835,7 +2935,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (app->settings.minimize_to_tray && !(GetKeyState(VK_SHIFT) & 0x8000)) {
                 if (!app->trayAdded) setup_tray_icon(app);
                 if (app->trayAdded) {
-                    ShowWindow(hwnd, SW_HIDE);
+                    hide_to_tray_or_apply_update(app);
                     return 0;
                 }
             }
@@ -2843,6 +2943,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
 
         case WM_DESTROY: {
+            /* If user explicitly exits while a verified patch is staged, silently apply on exit (no relaunch) */
+            if (app->stagedUpdate.ready && !app->silentPatchLaunched) {
+                apply_staged_update_silently(app, false, true);
+            }
             if (app->hotkeyRegistered) UnregisterHotKey(hwnd, HOTKEY_ID_GLOBAL);
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);

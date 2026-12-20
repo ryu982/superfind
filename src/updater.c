@@ -630,15 +630,93 @@ static bool download_https_file(
     return ok;
 }
 
-bool updater_download_and_apply(
+/* =========================================================================
+ * Anti-Loop Retry Stamp & Temp File Cleanup
+ * ========================================================================= */
+
+static uint64_t get_unix_seconds_now(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER ui;
+    ui.LowPart  = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    if (ui.QuadPart < 116444736000000000ULL) return 0;
+    return (ui.QuadPart - 116444736000000000ULL) / 10000000ULL;
+}
+
+static void get_update_stamp_path(wchar_t *out, size_t cap) {
+    wchar_t dir[MAX_PATH];
+    sw_get_appdata_dir(dir, SW_ARRAY_LEN(dir));
+    _snwprintf(out, cap, L"%s\\.update_stamp", dir);
+}
+
+static void record_update_attempt(const wchar_t *target_version) {
+    if (!target_version || !target_version[0]) return;
+    wchar_t stamp_path[MAX_PATH];
+    get_update_stamp_path(stamp_path, SW_ARRAY_LEN(stamp_path));
+    FILE *fp = _wfopen(stamp_path, L"wb");
+    if (!fp) return;
+    char ver_u8[64] = {0};
+    sw_utf16_to_utf8(target_version, -1, ver_u8, sizeof(ver_u8));
+    fprintf(fp, "%s %llu\n", ver_u8, (unsigned long long)get_unix_seconds_now());
+    fclose(fp);
+}
+
+bool updater_should_skip_silent_retry(const wchar_t *target_version) {
+    if (!target_version || !target_version[0]) return false;
+    wchar_t stamp_path[MAX_PATH];
+    get_update_stamp_path(stamp_path, SW_ARRAY_LEN(stamp_path));
+    FILE *fp = _wfopen(stamp_path, L"rb");
+    if (!fp) return false;
+    char ver_u8[64] = {0};
+    unsigned long long ts = 0;
+    int scanned = fscanf(fp, "%63s %llu", ver_u8, &ts);
+    fclose(fp);
+    if (scanned != 2) return false;
+
+    wchar_t stamped_w[64] = {0};
+    sw_utf8_to_utf16(ver_u8, -1, stamped_w, SW_ARRAY_LEN(stamped_w));
+    if (_wcsicmp(stamped_w, target_version) != 0) return false;
+
+    uint64_t now = get_unix_seconds_now();
+    return (now >= ts && (now - ts) < 1800ULL); /* 30-minute anti-loop cooldown */
+}
+
+void updater_cleanup_temp_files(void) {
+    wchar_t temp_dir[MAX_PATH] = {0};
+    if (!GetTempPathW(SW_ARRAY_LEN(temp_dir), temp_dir)) return;
+
+    wchar_t pat[MAX_PATH + 48];
+    _snwprintf(pat, SW_ARRAY_LEN(pat), L"%sSuperFind-Update-*.exe", temp_dir);
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                wchar_t full[MAX_PATH + 64];
+                _snwprintf(full, SW_ARRAY_LEN(full), L"%s%s", temp_dir, fd.cFileName);
+                DeleteFileW(full); /* Silently ignores if currently running */
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+}
+
+/* =========================================================================
+ * Phase 1: Silent Background Download + Verification (Staged)
+ * ========================================================================= */
+
+bool updater_download_and_stage(
     const UpdateReleaseInfo *info,
-    bool                     restart_in_tray,
+    StagedUpdate            *out_staged,
     UpdateProgressFn         progress_cb,
     void                    *userdata,
     wchar_t                 *err_msg,
     size_t                   err_cap
 ) {
-    if (!info || !err_msg || err_cap == 0) return false;
+    if (!info || !out_staged || !err_msg || err_cap == 0) return false;
+    ZeroMemory(out_staged, sizeof(*out_staged));
     err_msg[0] = L'\0';
 
     wchar_t install_dir[MAX_PATH] = {0};
@@ -655,34 +733,75 @@ bool updater_download_and_apply(
         return false;
     }
 
+    wchar_t dst_path[MAX_PATH + 64] = {0};
     if (use_installer) {
         wchar_t temp_dir[MAX_PATH] = {0};
         GetTempPathW(SW_ARRAY_LEN(temp_dir), temp_dir);
-        wchar_t setup_dst[MAX_PATH + 64];
-        _snwprintf(setup_dst, SW_ARRAY_LEN(setup_dst), L"%sSuperFind-Update-%s.exe", temp_dir, info->latest_version);
+        _snwprintf(dst_path, SW_ARRAY_LEN(dst_path), L"%sSuperFind-Update-%s.exe", temp_dir, info->latest_version);
+    } else {
+        wchar_t cur_exe[MAX_PATH] = {0};
+        GetModuleFileNameW(NULL, cur_exe, MAX_PATH);
+        _snwprintf(dst_path, SW_ARRAY_LEN(dst_path), L"%s.new", cur_exe);
+    }
 
-        if (!download_https_file(dl_url, setup_dst, dl_size, progress_cb, userdata, err_msg, err_cap)) {
-            return false;
-        }
-        if (!verify_pe_header(setup_dst)) {
-            DeleteFileW(setup_dst);
-            wcsncpy(err_msg, L"다운로드된 설치 파일 형식이 올바르지 않습니다.", err_cap - 1);
-            return false;
-        }
-        if (!verify_file_sha256(setup_dst, dl_sha256)) {
-            DeleteFileW(setup_dst);
-            wcsncpy(err_msg, L"업데이트 파일 SHA-256 무결성 검증에 실패했습니다.", err_cap - 1);
-            return false;
-        }
+    if (!download_https_file(dl_url, dst_path, dl_size, progress_cb, userdata, err_msg, err_cap)) {
+        return false;
+    }
+    if (!verify_pe_header(dst_path)) {
+        DeleteFileW(dst_path);
+        wcsncpy(err_msg, L"다운로드된 업데이트 파일 형식이 올바르지 않습니다.", err_cap - 1);
+        return false;
+    }
+    if (!verify_file_sha256(dst_path, dl_sha256)) {
+        DeleteFileW(dst_path);
+        wcsncpy(err_msg, L"업데이트 파일 SHA-256 무결성 검증에 실패했습니다.", err_cap - 1);
+        return false;
+    }
 
-        /* Launch silent in-place upgrade targeting the exact current install directory */
-        wchar_t cmd[MAX_PATH * 2 + 128];
-        if (installed && install_dir[0]) {
-            _snwprintf(cmd, SW_ARRAY_LEN(cmd), L"\"%s\" /S /D=\"%s\"%s",
-                       setup_dst, install_dir, restart_in_tray ? L" /TRAY" : L"");
+    out_staged->ready         = true;
+    out_staged->use_installer = use_installer;
+    wcsncpy(out_staged->version,     info->latest_version, SW_ARRAY_LEN(out_staged->version) - 1);
+    wcsncpy(out_staged->file_path,   dst_path,             SW_ARRAY_LEN(out_staged->file_path) - 1);
+    wcsncpy(out_staged->install_dir, install_dir,          SW_ARRAY_LEN(out_staged->install_dir) - 1);
+    return true;
+}
+
+/* =========================================================================
+ * Phase 2: Silent In-Place Apply (/S /UPDATE or Self-Deleting Swap Script)
+ * ========================================================================= */
+
+bool updater_launch_staged(
+    const StagedUpdate *staged,
+    bool                restart_after,
+    bool                restart_in_tray,
+    wchar_t            *err_msg,
+    size_t              err_cap
+) {
+    if (!staged || !staged->ready || !staged->file_path[0]) {
+        if (err_msg && err_cap > 0) wcsncpy(err_msg, L"적용할 업데이트 파일이 준비되지 않았습니다.", err_cap - 1);
+        return false;
+    }
+    if (err_msg && err_cap > 0) err_msg[0] = L'\0';
+
+    if (GetFileAttributesW(staged->file_path) == INVALID_FILE_ATTRIBUTES) {
+        if (err_msg && err_cap > 0) wcsncpy(err_msg, L"임시 업데이트 파일이 존재하지 않습니다.", err_cap - 1);
+        return false;
+    }
+
+    record_update_attempt(staged->version);
+
+    if (staged->use_installer) {
+        wchar_t temp_dir[MAX_PATH] = {0};
+        GetTempPathW(SW_ARRAY_LEN(temp_dir), temp_dir);
+
+        const wchar_t *launch_flag = !restart_after ? L" /NOSTART" : (restart_in_tray ? L" /TRAY" : L"");
+        wchar_t cmd[MAX_PATH * 2 + 160];
+        if (staged->install_dir[0]) {
+            _snwprintf(cmd, SW_ARRAY_LEN(cmd), L"\"%s\" /S /UPDATE /D=\"%s\"%s",
+                       staged->file_path, staged->install_dir, launch_flag);
         } else {
-            _snwprintf(cmd, SW_ARRAY_LEN(cmd), L"\"%s\" /S%s",
-                       setup_dst, restart_in_tray ? L" /TRAY" : L"");
+            _snwprintf(cmd, SW_ARRAY_LEN(cmd), L"\"%s\" /S /UPDATE%s",
+                       staged->file_path, launch_flag);
         }
 
         STARTUPINFOW si;
@@ -691,60 +810,43 @@ bool updater_download_and_apply(
         ZeroMemory(&pi, sizeof(pi));
         si.cb = sizeof(si);
         if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, temp_dir, &si, &pi)) {
-            wcsncpy(err_msg, L"업데이트 설치 프로그램을 실행할 수 없습니다.", err_cap - 1);
+            if (err_msg && err_cap > 0) wcsncpy(err_msg, L"업데이트 설치 프로그램을 실행할 수 없습니다.", err_cap - 1);
             return false;
         }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return true;
     } else {
-        /* Portable self-update: download beside current EXE, swap after process exit, restart */
         wchar_t cur_exe[MAX_PATH] = {0};
         GetModuleFileNameW(NULL, cur_exe, MAX_PATH);
-        wchar_t new_exe[MAX_PATH + 16];
-        _snwprintf(new_exe, SW_ARRAY_LEN(new_exe), L"%s.new", cur_exe);
 
-        if (!download_https_file(dl_url, new_exe, dl_size, progress_cb, userdata, err_msg, err_cap)) {
-            return false;
-        }
-        if (!verify_pe_header(new_exe)) {
-            DeleteFileW(new_exe);
-            wcsncpy(err_msg, L"다운로드된 실행 파일 형식이 올바르지 않습니다.", err_cap - 1);
-            return false;
-        }
-        if (!verify_file_sha256(new_exe, dl_sha256)) {
-            DeleteFileW(new_exe);
-            wcsncpy(err_msg, L"업데이트 파일 SHA-256 무결성 검증에 실패했습니다.", err_cap - 1);
-            return false;
-        }
-
-        /* Write a tiny self-deleting UTF-8 .cmd script to swap the EXE cleanly after exit */
         wchar_t temp_dir[MAX_PATH] = {0};
         GetTempPathW(SW_ARRAY_LEN(temp_dir), temp_dir);
         wchar_t bat_path[MAX_PATH + 48];
         _snwprintf(bat_path, SW_ARRAY_LEN(bat_path), L"%sSuperFind-SelfUpdate.cmd", temp_dir);
 
         char new_u8[1024], cur_u8[1024];
-        sw_utf16_to_utf8(new_exe, -1, new_u8, sizeof(new_u8));
-        sw_utf16_to_utf8(cur_exe, -1, cur_u8, sizeof(cur_u8));
+        sw_utf16_to_utf8(staged->file_path, -1, new_u8, sizeof(new_u8));
+        sw_utf16_to_utf8(cur_exe,           -1, cur_u8, sizeof(cur_u8));
 
         FILE *bfp = _wfopen(bat_path, L"wb");
         if (!bfp) {
-            DeleteFileW(new_exe);
-            wcsncpy(err_msg, L"임시 업데이트 스크립트를 생성할 수 없습니다.", err_cap - 1);
+            if (err_msg && err_cap > 0) wcsncpy(err_msg, L"임시 업데이트 스크립트를 생성할 수 없습니다.", err_cap - 1);
             return false;
         }
         fprintf(bfp,
                 "@echo off\r\n"
                 "chcp 65001 >nul\r\n"
                 "for /l %%%%i in (1,1,40) do (\r\n"
-                "  move /y \"%s\" \"%s\" >nul 2>nul && goto launch\r\n"
+                "  move /y \"%s\" \"%s\" >nul 2>nul && goto done\r\n"
                 "  ping -n 2 127.0.0.1 >nul\r\n"
                 ")\r\n"
-                ":launch\r\n"
-                "start \"\" \"%s\" %s\r\n"
-                "(goto) 2>nul & del /f /q \"%%~f0\"\r\n",
-                new_u8, cur_u8, cur_u8, restart_in_tray ? "--tray" : "--show");
+                ":done\r\n",
+                new_u8, cur_u8);
+        if (restart_after) {
+            fprintf(bfp, "start \"\" \"%s\" %s\r\n", cur_u8, restart_in_tray ? "--tray" : "--show");
+        }
+        fprintf(bfp, "(goto) 2>nul & del /f /q \"%%~f0\"\r\n");
         fclose(bfp);
 
         wchar_t cmd[MAX_PATH + 96];
@@ -759,13 +861,27 @@ bool updater_download_and_apply(
         si.wShowWindow = SW_HIDE;
 
         if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, temp_dir, &si, &pi)) {
-            DeleteFileW(new_exe);
             DeleteFileW(bat_path);
-            wcsncpy(err_msg, L"포터블 자동 교체 프로세스를 실행할 수 없습니다.", err_cap - 1);
+            if (err_msg && err_cap > 0) wcsncpy(err_msg, L"포터블 자동 교체 프로세스를 실행할 수 없습니다.", err_cap - 1);
             return false;
         }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return true;
     }
+}
+
+bool updater_download_and_apply(
+    const UpdateReleaseInfo *info,
+    bool                     restart_in_tray,
+    UpdateProgressFn         progress_cb,
+    void                    *userdata,
+    wchar_t                 *err_msg,
+    size_t                   err_cap
+) {
+    StagedUpdate staged;
+    if (!updater_download_and_stage(info, &staged, progress_cb, userdata, err_msg, err_cap)) {
+        return false;
+    }
+    return updater_launch_staged(&staged, true, restart_in_tray, err_msg, err_cap);
 }

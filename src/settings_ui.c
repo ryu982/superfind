@@ -393,7 +393,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LP
                                          BS_AUTOCHECKBOX | WS_TABSTOP, 44, 260, 448, 22, IDS_CHK_MIN_TRAY, st->fontReg);
             st->chkTopmost    = add_ctrl(st, 0, 0, L"BUTTON", L"SuperFind 창을 항상 다른 창 맨 위에 고정 (Always on Top)",
                                          BS_AUTOCHECKBOX | WS_TABSTOP, 44, 288, 448, 22, IDS_CHK_TOPMOST, st->fontReg);
-            st->chkAutoUpdate = add_ctrl(st, 0, 0, L"BUTTON", L"프로그램 시작 시 GitHub 최신 버전 자동 확인 및 업데이트 안내",
+            st->chkAutoUpdate = add_ctrl(st, 0, 0, L"BUTTON", L"백그라운드 자동 업데이트 (GitHub 최신 버전 무인 자동 패치)",
                                          BS_AUTOCHECKBOX | WS_TABSTOP, 44, 316, 448, 22, IDS_CHK_AUTOUPDATE, st->fontReg);
 
             /* ---- TAB 1: Search Behavior ---- */
