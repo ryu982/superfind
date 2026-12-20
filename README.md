@@ -1,18 +1,26 @@
-# SuperFind
+<p align="center">
+  <img src="res/banner.svg" width="100%" alt="SuperFind · Windows 파일 검색">
+</p>
 
-Windows에서 PC와 가상 드라이브의 파일·폴더를 한 번에 찾는 프로그램입니다. Google Drive나 NAVER WORKS Drive를 탐색기에 연결해 두면, 어느 드라이브에 저장했는지 몰라도 이름으로 찾을 수 있습니다. **파일명과 경로**를 검색하며 문서 본문은 검색하지 않습니다.
+<h3 align="center">PC와 가상 드라이브의 파일을 한 번에 찾으세요</h3>
 
-## 다운로드
+<p align="center">
+  Windows 탐색기에 연결한 Google Drive, NAVER WORKS Drive, 네트워크 공유 폴더까지<br>
+  파일명과 경로로 검색합니다. 문서 본문은 검색하지 않습니다.
+</p>
 
-[SuperFind v1.2.0 · Windows x64](https://github.com/ryu982/superfind/releases/tag/v1.2.0)
+<p align="center">
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.2.0/SuperFind-Setup-1.2.0-x64.exe"><strong>↓ Windows x64 설치 파일</strong></a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.2.0/SuperFind.exe">무설치 실행 파일</a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.2.0/sf.exe">명령줄 도구</a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/tag/v1.2.0">v1.2.0 릴리스 노트</a>
+</p>
 
-| 용도 | 다운로드 | 사용 방법 |
-| --- | --- | --- |
-| 설치형 | [SuperFind-Setup-1.2.0-x64.exe](https://github.com/ryu982/superfind/releases/download/v1.2.0/SuperFind-Setup-1.2.0-x64.exe) | 시작 메뉴와 바탕화면 바로가기, Windows 시작 시 자동 실행, 명령줄 도구의 PATH 등록 여부를 선택합니다. |
-| 무설치형 | [SuperFind.exe](https://github.com/ryu982/superfind/releases/download/v1.2.0/SuperFind.exe) | 원하는 폴더에 저장하고 바로 실행합니다. |
-| 명령줄 | [sf.exe](https://github.com/ryu982/superfind/releases/download/v1.2.0/sf.exe) | PowerShell이나 명령 프롬프트에서 검색합니다. 설치형에도 포함됩니다. |
+---
 
-## 처음 사용할 때
+## 빠른 시작
+
+설치형에는 명령줄 도구 `sf.exe`가 포함됩니다. 설치할 때 시작 메뉴와 바탕화면 바로가기, Windows 시작 시 자동 실행, 명령줄 도구의 PATH 등록 여부를 선택할 수 있습니다.
 
 1. SuperFind를 실행합니다. 창이 보이지 않으면 **Ctrl + Shift + F**를 눌러 시스템 트레이에 있는 검색창을 엽니다.
 2. 검색창에 `계약서 ext:hwp;hwpx;pdf !초안`을 입력해 보세요. 이름에 ‘계약서’가 들어간 한글·PDF 파일 중 ‘초안’이 들어간 파일은 제외됩니다. 처음에는 파일 목록을 만드는 동안 검색 결과가 늘어납니다.
@@ -43,19 +51,45 @@ Windows에서 PC와 가상 드라이브의 파일·폴더를 한 번에 찾는 �
 
 </details>
 
-## 검색 결과 활용
+## 자주 쓰는 단축키
 
-- 결과 목록에서 **Ctrl + C**를 누르면 파일을, **Ctrl + Shift + C**를 누르면 전체 경로를 복사합니다.
-- **파일 → 검색 결과 CSV로 내보내기**를 선택하면 이름, 경로, 크기, 수정한 날짜, 드라이브 구분을 표로 저장합니다.
-- 검색창에서 **Esc**를 누르면 검색어가 지워지고, 한 번 더 누르면 창이 트레이로 숨겨집니다. 프로그램을 종료하려면 **파일 → 완전히 종료**를 선택합니다.
-- **Ctrl + ,**로 환경설정을 열어 호출 단축키, 시작 방식, 자동 업데이트 확인, 색인에서 제외할 폴더를 바꿀 수 있습니다. **F1**은 검색 문법과 단축키 안내를 엽니다.
-- 실행 시와 6시간마다 백그라운드에서 GitHub 최신 릴리스를 확인해 새 버전이 있으면 **별도 팝업이나 사용자 조작 없이** SHA-256 무결성 검증 후 자동으로 무인 업데이트합니다(창이 열려 있을 때는 작업을 방해하지 않고 창을 닫는 순간 적용). 환경설정(`Ctrl+,`)에서 끌 수 있으며 **도움말 → 업데이트 확인**에서 수동 확인도 가능합니다.
+| 단축키 | 동작 |
+| --- | --- |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | 검색창 열기 |
+| <kbd>Enter</kbd> / <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | 파일 열기 / 파일 위치 열기 |
+| <kbd>Ctrl</kbd> + <kbd>C</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd> | 파일 복사 / 전체 경로 복사 |
+| <kbd>Esc</kbd> | 검색어 지우기, 한 번 더 누르면 트레이로 숨기기 |
+| <kbd>Ctrl</kbd> + <kbd>,</kbd> | 환경설정 열기 |
+| <kbd>F1</kbd> / <kbd>F5</kbd> | 검색 도움말 열기 / 전체 색인 다시 만들기 |
 
-## 드라이브나 파일이 보이지 않을 때
+## 사용 팁
+
+<details>
+<summary>검색 결과를 CSV로 저장하려면</summary>
+
+**파일 → 검색 결과 CSV로 내보내기**를 선택하면 이름, 경로, 크기, 수정한 날짜, 드라이브 구분을 표로 저장합니다.
+
+</details>
+
+<details>
+<summary>자동 업데이트와 실행 설정을 변경하려면</summary>
+
+SuperFind는 실행할 때와 이후 6시간마다 GitHub에서 새 릴리스를 확인합니다. 새 버전은 SHA-256 검증 후 별도 안내 없이 자동으로 설치됩니다. 검색창이 열려 있으면 창을 닫을 때 적용됩니다.
+
+**환경설정**에서 자동 업데이트 확인을 끄거나 호출 단축키, 시작 방식, 색인에서 제외할 폴더를 바꿀 수 있습니다. 직접 업데이트하려면 **도움말 → 업데이트 확인**을 선택합니다.
+
+프로그램을 종료하려면 **파일 → 완전히 종료**를 선택합니다.
+
+</details>
+
+<details>
+<summary>드라이브나 파일이 보이지 않을 때</summary>
 
 1. Windows 탐색기에서 해당 드라이브나 공유 폴더가 열리는지 확인합니다. 클라우드 서비스는 PC에 연결된 경로를 통해 검색합니다.
 2. 드라이브 문자가 없는 공유 폴더는 **색인 → 가상/네트워크 폴더 경로 추가**에서 직접 선택합니다.
 3. 파일을 옮기거나 드라이브를 다시 연결한 뒤에도 결과가 바뀌지 않으면 **F5**로 전체 색인을 다시 만듭니다.
+
+</details>
 
 ## 명령줄에서 검색하기
 

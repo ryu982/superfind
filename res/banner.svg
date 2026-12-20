@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 270" width="1080" height="270" role="img" aria-labelledby="title">
+  <title id="title">SuperFind &#183; Windows File Search</title>
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".4">
+      <stop stop-color="#eff7ff"/><stop offset=".65" stop-color="#d7ebff"/><stop offset="1" stop-color="#c5f4f1"/>
+    </linearGradient>
+    <linearGradient id="blue" x2=".4" y2="1">
+      <stop stop-color="#29afff"/><stop offset="1" stop-color="#1662df"/>
+    </linearGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="3" r="1.4" fill="#508bb8" opacity=".26"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1080" height="270" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1080" height="270" fill="url(#sky)"/>
+    <rect x="550" width="530" height="270" fill="url(#dots)"/>
+    <g fill="none" stroke="#fff" stroke-width="2" opacity=".8">
+      <circle cx="852" cy="135" r="190"/><circle cx="852" cy="135" r="152"/>
+    </g>
+    <g font-family="Segoe UI, Arial, sans-serif">
+      <text x="64" y="63" font-size="16" letter-spacing="4" font-weight="700" fill="#185198">WINDOWS FILE SEARCH</text>
+      <text x="58" y="155" font-size="90" letter-spacing="-4" font-weight="750" fill="#102b50">Super<tspan fill="#1368dc">Find</tspan></text>
+      <text x="65" y="211" font-size="22" font-weight="600" fill="#334f70">Local drives  &#183;  Cloud drives  &#183;  Network shares</text>
+    </g>
+    <g transform="translate(722 49) rotate(-7 110 90)">
+      <path fill="#1257c4" d="M0 24Q0 4 20 4H80L104 27H205Q225 27 225 47V160Q225 180 205 180H20Q0 180 0 160Z"/>
+      <rect x="16" y="40" width="193" height="106" rx="10" fill="#9cdcff"/>
+      <rect x="10" y="51" width="205" height="106" rx="10" fill="#fff"/>
+      <rect y="64" width="225" height="116" rx="18" fill="url(#blue)"/>
+    </g>
+    <g stroke-linecap="round">
+      <path d="M948 166L1001 219" stroke="#103e85" stroke-width="24"/>
+      <circle cx="912" cy="130" r="56" fill="#e8ffff" fill-opacity=".85" stroke="#103e85" stroke-width="14"/>
+      <path d="M883 127Q886 106 906 102" fill="none" stroke="#fff" stroke-width="10"/>
+      <path d="M673 111h28m-14-14v28M999 49h18m-9-9v18" stroke="#188de2" stroke-width="5"/>
+    </g>
+  </g>
+</svg>
