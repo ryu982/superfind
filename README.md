@@ -4,13 +4,13 @@ Windows에서 PC와 가상 드라이브의 파일·폴더를 한 번에 찾는 �
 
 ## 다운로드
 
-[SuperFind v1.0.0 · Windows x64](https://github.com/ryu982/superfind/releases/tag/v1.0.0)
+[SuperFind v1.1.0 · Windows x64](https://github.com/ryu982/superfind/releases/tag/v1.1.0)
 
 | 용도 | 다운로드 | 사용 방법 |
 | --- | --- | --- |
-| 설치형 | [SuperFind-Setup-1.0.0-x64.exe](https://github.com/ryu982/superfind/releases/download/v1.0.0/SuperFind-Setup-1.0.0-x64.exe) | 시작 메뉴와 바탕화면 바로가기, Windows 시작 시 자동 실행, 명령줄 도구의 PATH 등록 여부를 선택합니다. |
-| 무설치형 | [SuperFind.exe](https://github.com/ryu982/superfind/releases/download/v1.0.0/SuperFind.exe) | 원하는 폴더에 저장하고 바로 실행합니다. |
-| 명령줄 | [sf.exe](https://github.com/ryu982/superfind/releases/download/v1.0.0/sf.exe) | PowerShell이나 명령 프롬프트에서 검색합니다. 설치형에도 포함됩니다. |
+| 설치형 | [SuperFind-Setup-1.1.0-x64.exe](https://github.com/ryu982/superfind/releases/download/v1.1.0/SuperFind-Setup-1.1.0-x64.exe) | 시작 메뉴와 바탕화면 바로가기, Windows 시작 시 자동 실행, 명령줄 도구의 PATH 등록 여부를 선택합니다. |
+| 무설치형 | [SuperFind.exe](https://github.com/ryu982/superfind/releases/download/v1.1.0/SuperFind.exe) | 원하는 폴더에 저장하고 바로 실행합니다. |
+| 명령줄 | [sf.exe](https://github.com/ryu982/superfind/releases/download/v1.1.0/sf.exe) | PowerShell이나 명령 프롬프트에서 검색합니다. 설치형에도 포함됩니다. |
 
 ## 처음 사용할 때
 
@@ -48,7 +48,8 @@ Windows에서 PC와 가상 드라이브의 파일·폴더를 한 번에 찾는 �
 - 결과 목록에서 **Ctrl + C**를 누르면 파일을, **Ctrl + Shift + C**를 누르면 전체 경로를 복사합니다.
 - **파일 → 검색 결과 CSV로 내보내기**를 선택하면 이름, 경로, 크기, 수정한 날짜, 드라이브 구분을 표로 저장합니다.
 - 검색창에서 **Esc**를 누르면 검색어가 지워지고, 한 번 더 누르면 창이 트레이로 숨겨집니다. 프로그램을 종료하려면 **파일 → 완전히 종료**를 선택합니다.
-- **Ctrl + ,**로 환경설정을 열어 호출 단축키, 시작 방식, 색인에서 제외할 폴더를 바꿀 수 있습니다. **F1**은 검색 문법과 단축키 안내를 엽니다.
+- **Ctrl + ,**로 환경설정을 열어 호출 단축키, 시작 방식, 자동 업데이트 확인, 색인에서 제외할 폴더를 바꿀 수 있습니다. **F1**은 검색 문법과 단축키 안내를 엽니다.
+- 실행 시 GitHub 최신 릴리스를 백그라운드로 확인해 새 버전이 있으면 SHA-256 무결성 검증 후 자동으로 업데이트합니다. **도움말 → 업데이트 확인**이나 트레이 메뉴에서도 수동 확인할 수 있습니다.
 
 ## 드라이브나 파일이 보이지 않을 때
 
@@ -79,4 +80,4 @@ Windows에서 Visual Studio C++ Build Tools와 Windows SDK를 설치한 뒤 프�
 | 명령 | 생성 파일 |
 | --- | --- |
 | `build.bat` | `SuperFind.exe`, `sf.exe` |
-| `build_installer.bat` | 실행 파일과 설치 프로그램 `dist\SuperFind-Setup-1.0.0-x64.exe` |
+| `build_installer.bat` | 실행 파일과 설치 프로그램 `dist\SuperFind-Setup-1.1.0-x64.exe` |

@@ -7,7 +7,9 @@
 #define IDR_SETUP_PAYLOAD   501
 #define IDI_SETUP_ICON      101
 
-#define SW_APP_VERSION_W    L"1.0.0"
+#include "../src/version.h"
+
+#define SW_APP_VERSION_W    SF_VERSION_STR_W
 #define SW_APP_NAME_W       L"SuperFind"
 #define SW_APP_DISPLAY_W    L"SuperFind (파일 & 가상드라이브 초고속 검색)"
 #define SW_APP_PUBLISHER_W  L"SuperFind Project"

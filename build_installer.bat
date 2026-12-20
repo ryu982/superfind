@@ -49,16 +49,17 @@ echo [6/7] Packing release binaries into LZMS solid payload...
 build\pack_payload.exe build\payload.bin "SuperFind.exe=SuperFind.exe" "sf.exe=sf.exe" "Uninstall.exe=build\Uninstall.exe" "README.md=README.md"
 if errorlevel 1 exit /b 1
 
-echo [7/7] Compiling standalone installer (dist\SuperFind-Setup-1.0.0-x64.exe)...
+set "APP_VER=1.1.0"
+echo [7/7] Compiling standalone installer (dist\SuperFind-Setup-%APP_VER%-x64.exe)...
 rc.exe /nologo /c65001 /fo build\setup.res installer\setup.rc
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% installer\setup_main.c /Fe"dist\SuperFind-Setup-1.0.0-x64.exe" /link %LFLAGS% /SUBSYSTEM:WINDOWS build\setup.res %UI_LIBS% cabinet.lib
+cl.exe %CFLAGS% installer\setup_main.c /Fe"dist\SuperFind-Setup-%APP_VER%-x64.exe" /link %LFLAGS% /SUBSYSTEM:WINDOWS build\setup.res %UI_LIBS% cabinet.lib
 if errorlevel 1 exit /b 1
 
 echo.
 echo ================================================================
 echo [RELEASE INSTALLER BUILD SUCCESS]
-for %%F in (dist\SuperFind-Setup-1.0.0-x64.exe SuperFind.exe sf.exe build\Uninstall.exe) do (
+for %%F in (dist\SuperFind-Setup-%APP_VER%-x64.exe SuperFind.exe sf.exe build\Uninstall.exe) do (
     echo   - %%F  ^(%%~zF bytes^)
 )
 echo ================================================================

@@ -20,6 +20,7 @@
 #define IDS_CHK_START_MIN   3106
 #define IDS_CHK_MIN_TRAY    3107
 #define IDS_CHK_TOPMOST     3108
+#define IDS_CHK_AUTOUPDATE  3109
 
 /* Tab 1: Search */
 #define IDS_CHK_HIDDEN      3201
@@ -68,6 +69,7 @@ typedef struct SettingsDlgState {
     HWND            chkStartMin;
     HWND            chkMinTray;
     HWND            chkTopmost;
+    HWND            chkAutoUpdate;
 
     /* Tab 1 Controls */
     HWND            tab1[16];
@@ -264,10 +266,11 @@ static void sync_controls_from_draft(SettingsDlgState *st) {
     EnableWindow(st->btnHkClear, d->hotkey_enabled);
     InvalidateRect(st->hkBox, NULL, FALSE);
 
-    SendMessageW(st->chkAutostart, BM_SETCHECK, d->start_with_windows ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(st->chkStartMin,  BM_SETCHECK, d->start_minimized    ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(st->chkMinTray,   BM_SETCHECK, d->minimize_to_tray   ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(st->chkTopmost,   BM_SETCHECK, d->always_on_top      ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->chkAutostart,  BM_SETCHECK, d->start_with_windows ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->chkStartMin,   BM_SETCHECK, d->start_minimized    ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->chkMinTray,    BM_SETCHECK, d->minimize_to_tray   ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->chkTopmost,    BM_SETCHECK, d->always_on_top      ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->chkAutoUpdate, BM_SETCHECK, d->auto_check_updates ? BST_CHECKED : BST_UNCHECKED, 0);
 
     SendMessageW(st->chkHidden,      BM_SETCHECK, d->show_hidden_files    ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(st->chkHighlight,   BM_SETCHECK, d->highlight_matches    ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -294,10 +297,11 @@ static void read_controls_into_draft(SettingsDlgState *st) {
     AppSettings *d = &st->draft;
 
     d->hotkey_enabled     = (SendMessageW(st->chkHkEnable,  BM_GETCHECK, 0, 0) == BST_CHECKED);
-    d->start_with_windows = (SendMessageW(st->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    d->start_minimized    = (SendMessageW(st->chkStartMin,  BM_GETCHECK, 0, 0) == BST_CHECKED);
-    d->minimize_to_tray   = (SendMessageW(st->chkMinTray,   BM_GETCHECK, 0, 0) == BST_CHECKED);
-    d->always_on_top      = (SendMessageW(st->chkTopmost,   BM_GETCHECK, 0, 0) == BST_CHECKED);
+    d->start_with_windows = (SendMessageW(st->chkAutostart,  BM_GETCHECK, 0, 0) == BST_CHECKED);
+    d->start_minimized    = (SendMessageW(st->chkStartMin,   BM_GETCHECK, 0, 0) == BST_CHECKED);
+    d->minimize_to_tray   = (SendMessageW(st->chkMinTray,    BM_GETCHECK, 0, 0) == BST_CHECKED);
+    d->always_on_top      = (SendMessageW(st->chkTopmost,    BM_GETCHECK, 0, 0) == BST_CHECKED);
+    d->auto_check_updates = (SendMessageW(st->chkAutoUpdate, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
     d->show_hidden_files    = (SendMessageW(st->chkHidden,      BM_GETCHECK, 0, 0) == BST_CHECKED);
     d->highlight_matches    = (SendMessageW(st->chkHighlight,   BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -381,14 +385,16 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LP
                      SS_LEFT, 44, 140, 456, 20, 0, st->fontSmall);
 
             add_ctrl(st, 0, 0, L"BUTTON", L"시작 및 창 동작", BS_GROUPBOX, 28, 182, 488, 178, 0, st->fontBold);
-            st->chkAutostart = add_ctrl(st, 0, 0, L"BUTTON", L"Windows 시작 시 SuperFind 자동 실행",
-                                        BS_AUTOCHECKBOX | WS_TABSTOP, 44, 210, 440, 24, IDS_CHK_AUTOSTART, st->fontReg);
-            st->chkStartMin  = add_ctrl(st, 0, 0, L"BUTTON", L"시작 시 시스템 트레이로 최소화하여 백그라운드 실행",
-                                        BS_AUTOCHECKBOX | WS_TABSTOP, 44, 242, 440, 24, IDS_CHK_START_MIN, st->fontReg);
-            st->chkMinTray   = add_ctrl(st, 0, 0, L"BUTTON", L"창 닫기(X) 버튼 클릭 시 종료 대신 시스템 트레이로 최소화",
-                                        BS_AUTOCHECKBOX | WS_TABSTOP, 44, 274, 440, 24, IDS_CHK_MIN_TRAY, st->fontReg);
-            st->chkTopmost   = add_ctrl(st, 0, 0, L"BUTTON", L"SuperFind 창을 항상 다른 창 맨 위에 고정 (Always on Top)",
-                                        BS_AUTOCHECKBOX | WS_TABSTOP, 44, 306, 440, 24, IDS_CHK_TOPMOST, st->fontReg);
+            st->chkAutostart  = add_ctrl(st, 0, 0, L"BUTTON", L"Windows 시작 시 SuperFind 자동 실행",
+                                         BS_AUTOCHECKBOX | WS_TABSTOP, 44, 204, 448, 22, IDS_CHK_AUTOSTART, st->fontReg);
+            st->chkStartMin   = add_ctrl(st, 0, 0, L"BUTTON", L"시작 시 시스템 트레이로 최소화하여 백그라운드 실행",
+                                         BS_AUTOCHECKBOX | WS_TABSTOP, 44, 232, 448, 22, IDS_CHK_START_MIN, st->fontReg);
+            st->chkMinTray    = add_ctrl(st, 0, 0, L"BUTTON", L"창 닫기(X) 버튼 클릭 시 종료 대신 시스템 트레이로 최소화",
+                                         BS_AUTOCHECKBOX | WS_TABSTOP, 44, 260, 448, 22, IDS_CHK_MIN_TRAY, st->fontReg);
+            st->chkTopmost    = add_ctrl(st, 0, 0, L"BUTTON", L"SuperFind 창을 항상 다른 창 맨 위에 고정 (Always on Top)",
+                                         BS_AUTOCHECKBOX | WS_TABSTOP, 44, 288, 448, 22, IDS_CHK_TOPMOST, st->fontReg);
+            st->chkAutoUpdate = add_ctrl(st, 0, 0, L"BUTTON", L"프로그램 시작 시 GitHub 최신 버전 자동 확인 및 업데이트 안내",
+                                         BS_AUTOCHECKBOX | WS_TABSTOP, 44, 316, 448, 22, IDS_CHK_AUTOUPDATE, st->fontReg);
 
             /* ---- TAB 1: Search Behavior ---- */
             add_ctrl(st, 1, 0, L"BUTTON", L"검색 결과 표시 및 열기", BS_GROUPBOX, 28, 48, 488, 146, 0, st->fontBold);

@@ -1,12 +1,13 @@
 #include <windows.h>
 #include "resource.h"
+#include "../src/version.h"
 
 IDI_APP_ICON ICON "app.ico"
 1 RT_MANIFEST "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION SF_VERSION_QUAD
+ PRODUCTVERSION SF_VERSION_QUAD
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -19,11 +20,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "SuperFind Project"
             VALUE "FileDescription", "SuperFind - 초고속 파일 및 가상 드라이브 검색"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", SF_VERSION_FILE_STR_A
             VALUE "InternalName", "SuperFind.exe"
             VALUE "OriginalFilename", "SuperFind.exe"
             VALUE "ProductName", "SuperFind"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", SF_VERSION_FILE_STR_A
         END
     END
     BLOCK "VarFileInfo"

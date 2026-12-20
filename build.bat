@@ -33,12 +33,12 @@ rc.exe /nologo /c65001 /fo build\resource.res res\resource.rc
 if errorlevel 1 exit /b 1
 
 set "CFLAGS=/nologo /std:c11 /utf-8 /O2 /Oi /GL /MT /W4 /D NDEBUG /Fo"build\\""
-set "LIBS=user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib shlwapi.lib ole32.lib uxtheme.lib dwmapi.lib advapi32.lib delayimp.lib"
+set "LIBS=user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib shlwapi.lib ole32.lib uxtheme.lib dwmapi.lib advapi32.lib winhttp.lib bcrypt.lib delayimp.lib"
 set "LFLAGS=/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO"
-set "GUI_DELAY=/DELAYLOAD:ole32.dll /DELAYLOAD:comdlg32.dll"
+set "GUI_DELAY=/DELAYLOAD:ole32.dll /DELAYLOAD:comdlg32.dll /DELAYLOAD:winhttp.dll /DELAYLOAD:bcrypt.dll"
 
 echo [2/3] Compiling SuperFind.exe (Win32 Native GUI)...
-cl.exe %CFLAGS% src\main.c src\ui.c src\settings.c src\settings_ui.c src\drives.c src\index.c src\watcher.c src\search.c /Fe"SuperFind.exe" /link %LFLAGS% %GUI_DELAY% /SUBSYSTEM:WINDOWS build\resource.res %LIBS%
+cl.exe %CFLAGS% src\main.c src\ui.c src\settings.c src\settings_ui.c src\updater.c src\drives.c src\index.c src\watcher.c src\search.c /Fe"SuperFind.exe" /link %LFLAGS% %GUI_DELAY% /SUBSYSTEM:WINDOWS build\resource.res %LIBS%
 if errorlevel 1 exit /b 1
 
 echo [3/3] Compiling sf.exe (Fast CLI Companion)...

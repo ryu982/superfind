@@ -17,6 +17,7 @@ void settings_set_defaults(AppSettings *s) {
     s->start_minimized      = true;
     s->minimize_to_tray     = true;
     s->always_on_top        = true;
+    s->auto_check_updates   = true;
 
     /* Search Behavior */
     s->show_hidden_files    = true;
@@ -67,6 +68,7 @@ void settings_load(AppSettings *s) {
         s->start_minimized      = GetPrivateProfileIntW(L"General", L"StartMinimized",   s->start_minimized ? 1 : 0, ini) != 0;
         s->minimize_to_tray     = GetPrivateProfileIntW(L"General", L"MinimizeToTray",   s->minimize_to_tray ? 1 : 0, ini) != 0;
         s->always_on_top        = GetPrivateProfileIntW(L"General", L"AlwaysOnTop",      s->always_on_top ? 1 : 0, ini) != 0;
+        s->auto_check_updates   = GetPrivateProfileIntW(L"General", L"AutoCheckUpdates", s->auto_check_updates ? 1 : 0, ini) != 0;
 
         s->show_hidden_files    = GetPrivateProfileIntW(L"Search", L"ShowHiddenFiles",   s->show_hidden_files ? 1 : 0, ini) != 0;
         s->highlight_matches    = GetPrivateProfileIntW(L"Search", L"HighlightMatches",  s->highlight_matches ? 1 : 0, ini) != 0;
@@ -115,6 +117,7 @@ bool settings_save(const AppSettings *s) {
         L"StartMinimized=%d\r\n"
         L"MinimizeToTray=%d\r\n"
         L"AlwaysOnTop=%d\r\n"
+        L"AutoCheckUpdates=%d\r\n"
         L"[Search]\r\n"
         L"ShowHiddenFiles=%d\r\n"
         L"HighlightMatches=%d\r\n"
@@ -135,6 +138,7 @@ bool settings_save(const AppSettings *s) {
         s->start_minimized ? 1 : 0,
         s->minimize_to_tray ? 1 : 0,
         s->always_on_top ? 1 : 0,
+        s->auto_check_updates ? 1 : 0,
         s->show_hidden_files ? 1 : 0,
         s->highlight_matches ? 1 : 0,
         s->single_click_open ? 1 : 0,

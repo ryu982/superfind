@@ -51,6 +51,8 @@ typedef struct SetupUi {
 
     InstallOpts opts;
     bool        installed;
+    bool        isUpgrade;
+    wchar_t     prevVersion[32];
     wchar_t     installedExe[MAX_PATH];
 } SetupUi;
 
@@ -285,9 +287,41 @@ static void launch_installed_superfind(const wchar_t *exe_path, bool in_tray) {
     ShellExecuteW(NULL, L"open", exe_path, in_tray ? L"--tray" : L"--show", dir, SW_SHOWNORMAL);
 }
 
+static bool detect_existing_install(wchar_t *out_dir, size_t dir_cap, wchar_t *out_ver, size_t ver_cap) {
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, SW_UNINSTALL_REG_KEY, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    wchar_t loc[MAX_PATH] = {0};
+    DWORD type = 0, cb = sizeof(loc) - sizeof(wchar_t);
+    bool found = false;
+    if (RegQueryValueExW(hKey, L"InstallLocation", NULL, &type, (LPBYTE)loc, &cb) == ERROR_SUCCESS &&
+        type == REG_SZ && loc[0]) {
+        sw_trim_trailing_slash(loc);
+        wcsncpy(out_dir, loc, dir_cap - 1);
+        out_dir[dir_cap - 1] = L'\0';
+        found = true;
+    }
+    if (out_ver && ver_cap > 0) {
+        out_ver[0] = L'\0';
+        cb = (DWORD)((ver_cap - 1) * sizeof(wchar_t));
+        if (RegQueryValueExW(hKey, L"DisplayVersion", NULL, &type, (LPBYTE)out_ver, &cb) != ERROR_SUCCESS ||
+            type != REG_SZ) {
+            out_ver[0] = L'\0';
+        }
+    }
+    RegCloseKey(hKey);
+    return found;
+}
+
 static void parse_cmdline(const wchar_t *cmd, InstallOpts *opts) {
     ZeroMemory(opts, sizeof(*opts));
-    sw_get_default_install_dir(opts->install_dir, SW_ARRAY_LEN(opts->install_dir));
+    if (detect_existing_install(opts->install_dir, SW_ARRAY_LEN(opts->install_dir),
+                                g_su.prevVersion, SW_ARRAY_LEN(g_su.prevVersion))) {
+        g_su.isUpgrade = true;
+    } else {
+        sw_get_default_install_dir(opts->install_dir, SW_ARRAY_LEN(opts->install_dir));
+    }
     opts->create_start_menu = true;
     opts->create_desktop    = true;
     opts->add_to_path       = true;
@@ -383,13 +417,23 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                                             sdpi(20), sdpi(342), sdpi(504), sdpi(16), hwnd, (HMENU)IDC_PROGRESS, g_su.hInst, NULL);
             SendMessageW(g_su.progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
+            wchar_t init_status[256];
+            if (g_su.isUpgrade && g_su.prevVersion[0]) {
+                _snwprintf(init_status, SW_ARRAY_LEN(init_status),
+                           L"기존 설치 버전(v%s) 감지됨 — 설정·색인을 유지한 채 v%s로 업그레이드합니다.",
+                           g_su.prevVersion, SW_APP_VERSION_W);
+            } else {
+                wcscpy(init_status, L"설치 준비 완료 — Pure C 네이티브 바이너리 (설치 용량 약 750 KB, 별도 런타임 불필요)");
+            }
+
             g_su.lblStatus = CreateWindowExW(0, L"STATIC",
-                                             L"설치 준비 완료 — Pure C 네이티브 바이너리 (설치 용량 약 700 KB, 별도 런타임 불필요)",
+                                             init_status,
                                              WS_CHILD | WS_VISIBLE | SS_LEFT,
                                              sdpi(20), sdpi(364), sdpi(504), sdpi(20), hwnd, (HMENU)IDC_LBL_STATUS, g_su.hInst, NULL);
             SendMessageW(g_su.lblStatus, WM_SETFONT, (WPARAM)g_su.fontSmall, TRUE);
 
-            g_su.btnInstall = CreateWindowExW(0, L"BUTTON", L"지금 설치", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
+            g_su.btnInstall = CreateWindowExW(0, L"BUTTON", g_su.isUpgrade ? L"업데이트 설치" : L"지금 설치",
+                                              WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP,
                                               sdpi(316), sdpi(396), sdpi(112), sdpi(34), hwnd, (HMENU)IDC_BTN_INSTALL, g_su.hInst, NULL);
             g_su.btnCancel  = CreateWindowExW(0, L"BUTTON", L"취소", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
                                               sdpi(436), sdpi(396), sdpi(88), sdpi(34), hwnd, (HMENU)IDC_BTN_CANCEL, g_su.hInst, NULL);

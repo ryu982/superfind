@@ -61,6 +61,7 @@
 #define IDM_SET_WATCHER     2027
 #define IDM_SET_MIN_TRAY    2028
 #define IDM_HELP_ABOUT      2029
+#define IDM_CHECK_UPDATE    2030
 
 #define IDM_TRAY_SHOW       2101
 #define IDM_TRAY_SETTINGS   2102

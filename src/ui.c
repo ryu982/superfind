@@ -5,6 +5,7 @@
 #include "watcher.h"
 #include "settings.h"
 #include "settings_ui.h"
+#include "updater.h"
 #include "../res/resource.h"
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
@@ -15,10 +16,14 @@
 #define TIMER_ID_SEARCH         1
 #define TIMER_ID_WATCH_SYNC     2
 #define TIMER_ID_LIVE_PULSE     3
+#define TIMER_ID_AUTO_UPDATE    4
 
 #define IDC_LIST_HEADER         1090
 #define SWLVM_GETITEMCOUNT      (WM_APP + 50)
 #define WM_APP_INIT_TRAY        (WM_APP + 20)
+#define WM_APP_UPDATE_CHECK_DONE (WM_APP + 21)
+#define WM_APP_UPDATE_PROGRESS   (WM_APP + 22)
+#define WM_APP_UPDATE_APPLY_DONE (WM_APP + 23)
 
 /* Modern Clean Color Palette */
 #define COL_BG_HEADER           RGB(246, 248, 252)
@@ -148,6 +153,7 @@ typedef struct AppState {
     bool            settingsOpen;
     bool            comInitialized;
     UINT            livePulseMs;
+    volatile LONG   updateBusy;
     WNDPROC         origEditProc;
 } AppState;
 
@@ -965,14 +971,143 @@ static void action_show_about(AppState *app) {
     }
     wchar_t msg[512];
     _snwprintf(msg, SW_ARRAY_LEN(msg),
-        L"SuperFind v1.0 (Pure C11 / Win32 Native)\n\n"
+        L"SuperFind v%s (Pure C11 / Win32 Native)\n\n"
         L"• 로컬 NTFS(MFT) 및 가상 드라이브(Google Drive, NAVER WORKS, SUBST 등) 초고속 검색\n"
         L"• 락 프리 페이지 아레나 & 저부하 백그라운드 분산 인덱싱\n"
+        L"• GitHub Releases 자동 업데이트 확인 지원\n"
         L"• 현재 전역 호출 단축키: %s\n"
         L"• 환경설정 단축키: Ctrl + ,",
-        hk_str
+        SF_VERSION_STR_W, hk_str
     );
     MessageBoxW(app->hwndMain, msg, L"SuperFind 정보", MB_ICONINFORMATION);
+}
+
+/* =========================================================================
+ * Background GitHub Releases Auto-Updater (WinHTTP + CNG SHA-256)
+ * Runs completely off the UI thread with delay-loaded DLLs (0ms boot cost!)
+ * ========================================================================= */
+
+typedef struct UpdateCheckJob {
+    AppState *app;
+    bool      manual;
+} UpdateCheckJob;
+
+typedef struct UpdateApplyJob {
+    AppState         *app;
+    UpdateReleaseInfo info;
+    bool              restart_in_tray;
+} UpdateApplyJob;
+
+typedef struct UpdateApplyResult {
+    bool    ok;
+    wchar_t error_msg[256];
+} UpdateApplyResult;
+
+static DWORD WINAPI update_check_thread_proc(LPVOID param) {
+    UpdateCheckJob *job = (UpdateCheckJob *)param;
+    AppState *app = job->app;
+    bool manual = job->manual;
+    free(job);
+
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+    UpdateReleaseInfo *res = (UpdateReleaseInfo *)calloc(1, sizeof(UpdateReleaseInfo));
+    if (res) {
+        updater_check_latest(res, NULL);
+        res->manual_trigger = manual;
+        if (!app->hwndMain || !PostMessageW(app->hwndMain, WM_APP_UPDATE_CHECK_DONE, 0, (LPARAM)res)) {
+            free(res);
+            InterlockedExchange(&app->updateBusy, 0);
+        }
+    } else {
+        InterlockedExchange(&app->updateBusy, 0);
+    }
+    return 0;
+}
+
+static void start_update_check(AppState *app, bool manual) {
+    if (InterlockedCompareExchange(&app->updateBusy, 1, 0) != 0) {
+        if (manual) {
+            MessageBoxW(app->hwndMain, L"이미 업데이트를 확인하거나 다운로드하는 중입니다.",
+                        L"SuperFind 업데이트", MB_ICONINFORMATION);
+        }
+        return;
+    }
+
+    UpdateCheckJob *job = (UpdateCheckJob *)calloc(1, sizeof(UpdateCheckJob));
+    if (!job) {
+        InterlockedExchange(&app->updateBusy, 0);
+        return;
+    }
+    job->app = app;
+    job->manual = manual;
+
+    if (manual) {
+        set_indexing_status(app, L"GitHub 최신 버전 확인 중...");
+        update_status_bar(app);
+    }
+
+    HANDLE h = CreateThread(NULL, 0, update_check_thread_proc, job, 0, NULL);
+    if (h) {
+        CloseHandle(h);
+    } else {
+        free(job);
+        InterlockedExchange(&app->updateBusy, 0);
+    }
+}
+
+static void on_update_dl_progress(int pct, uint64_t done, uint64_t total, void *userdata) {
+    (void)done; (void)total;
+    AppState *app = (AppState *)userdata;
+    if (app && app->hwndMain) {
+        PostMessageW(app->hwndMain, WM_APP_UPDATE_PROGRESS, (WPARAM)pct, 0);
+    }
+}
+
+static DWORD WINAPI update_apply_thread_proc(LPVOID param) {
+    UpdateApplyJob *job = (UpdateApplyJob *)param;
+    AppState *app = job->app;
+
+    UpdateApplyResult *ar = (UpdateApplyResult *)calloc(1, sizeof(UpdateApplyResult));
+    if (ar) {
+        ar->ok = updater_download_and_apply(
+            &job->info, job->restart_in_tray,
+            on_update_dl_progress, app,
+            ar->error_msg, SW_ARRAY_LEN(ar->error_msg)
+        );
+        if (!app->hwndMain || !PostMessageW(app->hwndMain, WM_APP_UPDATE_APPLY_DONE, 0, (LPARAM)ar)) {
+            free(ar);
+            InterlockedExchange(&app->updateBusy, 0);
+        }
+    } else {
+        InterlockedExchange(&app->updateBusy, 0);
+    }
+    free(job);
+    return 0;
+}
+
+static void start_update_apply(AppState *app, const UpdateReleaseInfo *info) {
+    UpdateApplyJob *job = (UpdateApplyJob *)calloc(1, sizeof(UpdateApplyJob));
+    if (!job) {
+        InterlockedExchange(&app->updateBusy, 0);
+        return;
+    }
+    job->app = app;
+    job->info = *info;
+    job->restart_in_tray = !IsWindowVisible(app->hwndMain);
+
+    wchar_t st[128];
+    _snwprintf(st, SW_ARRAY_LEN(st), L"SuperFind v%s 업데이트 다운로드 중...", info->latest_version);
+    set_indexing_status(app, st);
+    update_status_bar(app);
+
+    HANDLE h = CreateThread(NULL, 0, update_apply_thread_proc, job, 0, NULL);
+    if (h) {
+        CloseHandle(h);
+    } else {
+        free(job);
+        InterlockedExchange(&app->updateBusy, 0);
+    }
 }
 
 static void apply_global_hotkey(AppState *app, bool warn_on_fail) {
@@ -2046,6 +2181,7 @@ static HMENU build_main_menubar(void) {
 
     HMENU mHelp = CreatePopupMenu();
     AppendMenuW(mHelp, MF_STRING, IDM_HELP_SYNTAX,   L"검색 문법 및 단축키 안내(&H)\tF1");
+    AppendMenuW(mHelp, MF_STRING, IDM_CHECK_UPDATE,  L"업데이트 확인(&U)...");
     AppendMenuW(mHelp, MF_SEPARATOR, 0, NULL);
     AppendMenuW(mHelp, MF_STRING, IDM_HELP_ABOUT,    L"SuperFind 정보(&A)");
 
@@ -2146,6 +2282,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             sync_menu_checkmarks(app);
             update_status_bar(app);
             PostMessageW(hwnd, WM_APP_INIT_TRAY, 0, 0);
+            if (app->settings.auto_check_updates) {
+                SetTimer(hwnd, TIMER_ID_AUTO_UPDATE, 3000, NULL);
+            }
             SetFocus(app->hwndEdit);
             return 0;
         }
@@ -2155,6 +2294,112 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 setup_tray_icon(app);
             }
             return 0;
+
+        case WM_APP_UPDATE_CHECK_DONE: {
+            UpdateReleaseInfo *info = (UpdateReleaseInfo *)lParam;
+            if (!info) {
+                InterlockedExchange(&app->updateBusy, 0);
+                return 0;
+            }
+            if (info->manual_trigger && InterlockedCompareExchange(&app->isIndexing, 0, 0) == 0) {
+                set_indexing_status(app, L"");
+                update_status_bar(app);
+            }
+
+            if (info->status == UPDATE_STATUS_AVAILABLE) {
+                wchar_t notes_snip[420] = {0};
+                if (info->release_notes[0]) {
+                    wcsncpy(notes_snip, info->release_notes, 380);
+                    notes_snip[380] = L'\0';
+                    if (wcslen(info->release_notes) > 380) {
+                        wcscat_s(notes_snip, SW_ARRAY_LEN(notes_snip), L"\n...");
+                    }
+                }
+                wchar_t prompt[1024];
+                if (notes_snip[0]) {
+                    _snwprintf(
+                        prompt, SW_ARRAY_LEN(prompt),
+                        L"SuperFind 새 버전이 GitHub에 배포되었습니다!\n\n"
+                        L"• 현재 버전: v%s\n"
+                        L"• 최신 버전: v%s\n\n"
+                        L"%s\n\n"
+                        L"지금 자동으로 다운로드하여 업데이트하시겠습니까?\n"
+                        L"(업데이트 완료 후 SuperFind가 자동으로 다시 실행됩니다.)",
+                        info->current_version, info->latest_version, notes_snip
+                    );
+                } else {
+                    _snwprintf(
+                        prompt, SW_ARRAY_LEN(prompt),
+                        L"SuperFind 새 버전이 GitHub에 배포되었습니다!\n\n"
+                        L"• 현재 버전: v%s\n"
+                        L"• 최신 버전: v%s\n\n"
+                        L"지금 자동으로 다운로드하여 업데이트하시겠습니까?\n"
+                        L"(업데이트 완료 후 SuperFind가 자동으로 다시 실행됩니다.)",
+                        info->current_version, info->latest_version
+                    );
+                }
+
+                UINT mb_flags = MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST;
+                HWND owner = IsWindowVisible(hwnd) ? hwnd : NULL;
+                int ans = MessageBoxW(owner, prompt, L"SuperFind 업데이트 안내", mb_flags);
+                if (ans == IDYES) {
+                    /* Keep updateBusy = 1 while download/apply runs */
+                    start_update_apply(app, info);
+                    free(info);
+                    return 0;
+                }
+            } else if (info->manual_trigger) {
+                if (info->status == UPDATE_STATUS_UP_TO_DATE) {
+                    wchar_t umsg[256];
+                    _snwprintf(umsg, SW_ARRAY_LEN(umsg),
+                               L"현재 최신 버전(v%s)을 사용 중입니다.", info->current_version);
+                    MessageBoxW(hwnd, umsg, L"SuperFind 업데이트 확인", MB_ICONINFORMATION);
+                } else {
+                    wchar_t umsg[384];
+                    _snwprintf(umsg, SW_ARRAY_LEN(umsg),
+                               L"업데이트를 확인할 수 없습니다.\n\n사유: %s",
+                               info->error_msg[0] ? info->error_msg : L"네트워크 오류");
+                    MessageBoxW(hwnd, umsg, L"SuperFind 업데이트 확인", MB_ICONWARNING);
+                }
+            }
+
+            free(info);
+            InterlockedExchange(&app->updateBusy, 0);
+            return 0;
+        }
+
+        case WM_APP_UPDATE_PROGRESS: {
+            int pct = (int)wParam;
+            wchar_t st[128];
+            _snwprintf(st, SW_ARRAY_LEN(st), L"SuperFind 업데이트 다운로드 및 검증 중... (%d%%)", pct);
+            set_indexing_status(app, st);
+            update_status_bar(app);
+            return 0;
+        }
+
+        case WM_APP_UPDATE_APPLY_DONE: {
+            UpdateApplyResult *ar = (UpdateApplyResult *)lParam;
+            if (ar) {
+                if (ar->ok) {
+                    free(ar);
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                wchar_t umsg[384];
+                _snwprintf(umsg, SW_ARRAY_LEN(umsg),
+                           L"자동 업데이트를 완료할 수 없습니다.\n\n사유: %s",
+                           ar->error_msg[0] ? ar->error_msg : L"알 수 없는 오류");
+                MessageBoxW(IsWindowVisible(hwnd) ? hwnd : NULL, umsg,
+                            L"SuperFind 업데이트 오류", MB_ICONERROR | MB_TOPMOST);
+                free(ar);
+            }
+            if (InterlockedCompareExchange(&app->isIndexing, 0, 0) == 0) {
+                set_indexing_status(app, L"");
+                update_status_bar(app);
+            }
+            InterlockedExchange(&app->updateBusy, 0);
+            return 0;
+        }
 
         case WM_SIZE:
             layout_main_window(app);
@@ -2342,6 +2587,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     action_open_settings(app);
                     break;
                 case IDM_HELP_SYNTAX:    action_show_help(app); break;
+                case IDM_CHECK_UPDATE:   start_update_check(app, true); break;
                 case IDM_HELP_ABOUT:     action_show_about(app); break;
                 case IDM_TRAY_SHOW:      show_and_focus_window(app); break;
                 case IDM_TRAY_EXIT:      DestroyWindow(hwnd); break;
@@ -2358,6 +2604,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (wParam == TIMER_ID_WATCH_SYNC) {
                 KillTimer(hwnd, TIMER_ID_WATCH_SYNC);
                 trigger_search(app);
+                return 0;
+            }
+            if (wParam == TIMER_ID_AUTO_UPDATE) {
+                KillTimer(hwnd, TIMER_ID_AUTO_UPDATE);
+                if (app->settings.auto_check_updates) {
+                    start_update_check(app, false);
+                }
                 return 0;
             }
             if (wParam == TIMER_ID_LIVE_PULSE) {
@@ -2568,6 +2821,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 AppendMenuW(tm, MF_STRING, IDM_TRAY_SHOW,     show_lbl);
                 AppendMenuW(tm, MF_STRING, IDM_TRAY_SETTINGS, L"환경설정... (Ctrl+,)");
                 AppendMenuW(tm, MF_STRING, IDM_TRAY_REINDEX,  L"백그라운드 전체 재색인");
+                AppendMenuW(tm, MF_STRING, IDM_CHECK_UPDATE,  L"업데이트 확인...");
                 AppendMenuW(tm, MF_SEPARATOR, 0, NULL);
                 AppendMenuW(tm, MF_STRING, IDM_TRAY_EXIT,     L"종료");
                 SetMenuDefaultItem(tm, IDM_TRAY_SHOW, FALSE);

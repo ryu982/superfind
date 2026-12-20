@@ -14,6 +14,7 @@ typedef struct AppSettings {
     bool     start_minimized;
     bool     minimize_to_tray;
     bool     always_on_top;
+    bool     auto_check_updates;
 
     /* Search Behavior */
     bool     show_hidden_files;
