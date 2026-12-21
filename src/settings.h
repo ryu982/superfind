@@ -15,6 +15,7 @@ typedef struct AppSettings {
     bool     minimize_to_tray;
     bool     always_on_top;
     bool     auto_check_updates;
+    uint32_t ui_zoom_pct;          /* 70 .. 200 (default 100) */
 
     /* Search Behavior */
     bool     show_hidden_files;

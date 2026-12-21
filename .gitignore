@@ -82,3 +82,7 @@ $RECYCLE.BIN/
 *.swp
 *.swo
 *~
+
+# Local development notes & reports
+SuperFind_개발과정_리포트.html
+*_개발과정*.html

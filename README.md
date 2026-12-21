@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.2.0/SuperFind-Setup-1.2.0-x64.exe"><strong>↓ Windows x64 설치 파일</strong></a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.2.0/SuperFind.exe">무설치 실행 파일</a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.2.0/sf.exe">명령줄 도구</a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/tag/v1.2.0">v1.2.0 릴리스 노트</a>
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.3.0/SuperFind-Setup-1.3.0-x64.exe"><strong>↓ Windows x64 설치 파일</strong></a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.3.0/SuperFind.exe">무설치 실행 파일</a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.3.0/sf.exe">명령줄 도구</a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/tag/v1.3.0">v1.3.0 릴리스 노트</a>
 </p>
 
 ---
@@ -71,6 +71,7 @@
 | <kbd>Enter</kbd> / <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | 파일 열기 / 파일 위치 열기 |
 | <kbd>Ctrl</kbd> + <kbd>C</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd> | 파일 복사 / 전체 경로 복사 |
 | <kbd>Esc</kbd> | 검색어 지우기, 한 번 더 누르면 트레이로 숨기기 |
+| <kbd>Ctrl</kbd> + <kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | 화면·메뉴·리본·아이콘 확대 / 축소 / 기본 크기 (70%~200%, <kbd>Ctrl</kbd>+휠 지원) |
 | <kbd>Ctrl</kbd> + <kbd>,</kbd> | 환경설정 열기 |
 | <kbd>F1</kbd> / <kbd>F5</kbd> | 검색 도움말 열기 / 전체 색인 다시 만들기 |
 
@@ -126,4 +127,4 @@ Windows에서 Visual Studio C++ Build Tools와 Windows SDK를 설치한 뒤 프�
 | 명령 | 생성 파일 |
 | --- | --- |
 | `build.bat` | `SuperFind.exe`, `sf.exe` |
-| `build_installer.bat` | 실행 파일과 설치 프로그램 `dist\SuperFind-Setup-1.2.0-x64.exe` |
+| `build_installer.bat` | 실행 파일과 설치 프로그램 `dist\SuperFind-Setup-1.3.0-x64.exe` |

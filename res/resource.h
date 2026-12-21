@@ -29,6 +29,13 @@
 #define IDC_CAT_CODE        1027
 #define IDC_CAT_COUNT       8
 
+/* Integrated Scalable Top Menu Bar & Zoom Controls */
+#define IDC_MENU_BTN_BASE   1040
+#define IDC_MENU_BTN_COUNT  6
+#define IDC_ZOOM_OUT_BTN    1048
+#define IDC_ZOOM_PCT_BTN    1049
+#define IDC_ZOOM_IN_BTN     1050
+
 /* Dynamic Drive Check/Pill Buttons (1100..1163) */
 #define IDC_DRIVE_BTN_BASE  1100
 #define IDC_DRIVE_BTN_MAX   1163
@@ -62,6 +69,9 @@
 #define IDM_SET_MIN_TRAY    2028
 #define IDM_HELP_ABOUT      2029
 #define IDM_CHECK_UPDATE    2030
+#define IDM_VIEW_ZOOM_IN    2031
+#define IDM_VIEW_ZOOM_OUT   2032
+#define IDM_VIEW_ZOOM_RESET 2033
 
 #define IDM_TRAY_SHOW       2101
 #define IDM_TRAY_SETTINGS   2102

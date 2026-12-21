@@ -18,6 +18,7 @@ void settings_set_defaults(AppSettings *s) {
     s->minimize_to_tray     = true;
     s->always_on_top        = true;
     s->auto_check_updates   = true;
+    s->ui_zoom_pct          = 100;
 
     /* Search Behavior */
     s->show_hidden_files    = true;
@@ -69,6 +70,7 @@ void settings_load(AppSettings *s) {
         s->minimize_to_tray     = GetPrivateProfileIntW(L"General", L"MinimizeToTray",   s->minimize_to_tray ? 1 : 0, ini) != 0;
         s->always_on_top        = GetPrivateProfileIntW(L"General", L"AlwaysOnTop",      s->always_on_top ? 1 : 0, ini) != 0;
         s->auto_check_updates   = GetPrivateProfileIntW(L"General", L"AutoCheckUpdates", s->auto_check_updates ? 1 : 0, ini) != 0;
+        s->ui_zoom_pct          = clamp_u32((uint32_t)GetPrivateProfileIntW(L"General", L"UiZoomPct", (int)s->ui_zoom_pct, ini), 70, 200);
 
         s->show_hidden_files    = GetPrivateProfileIntW(L"Search", L"ShowHiddenFiles",   s->show_hidden_files ? 1 : 0, ini) != 0;
         s->highlight_matches    = GetPrivateProfileIntW(L"Search", L"HighlightMatches",  s->highlight_matches ? 1 : 0, ini) != 0;
@@ -118,6 +120,7 @@ bool settings_save(const AppSettings *s) {
         L"MinimizeToTray=%d\r\n"
         L"AlwaysOnTop=%d\r\n"
         L"AutoCheckUpdates=%d\r\n"
+        L"UiZoomPct=%u\r\n"
         L"[Search]\r\n"
         L"ShowHiddenFiles=%d\r\n"
         L"HighlightMatches=%d\r\n"
@@ -139,6 +142,7 @@ bool settings_save(const AppSettings *s) {
         s->minimize_to_tray ? 1 : 0,
         s->always_on_top ? 1 : 0,
         s->auto_check_updates ? 1 : 0,
+        s->ui_zoom_pct,
         s->show_hidden_files ? 1 : 0,
         s->highlight_matches ? 1 : 0,
         s->single_click_open ? 1 : 0,

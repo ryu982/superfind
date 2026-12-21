@@ -50,9 +50,10 @@
 #define VLIST_COL_COUNT         5
 
 typedef struct IconCacheSlot {
-    char ext[16];
-    int  icon_idx;
-    bool used;
+    char  ext[16];
+    int   icon_idx;
+    HICON hicon;
+    bool  used;
 } IconCacheSlot;
 
 typedef struct IndexJobCancel {
@@ -83,6 +84,13 @@ typedef struct AppState {
     HWND            hwndOptPath;
     HWND            hwndOptRegex;
 
+    HWND            hwndMenuBtns[IDC_MENU_BTN_COUNT];
+    HWND            hwndZoomOutBtn;
+    HWND            hwndZoomPctBtn;
+    HWND            hwndZoomInBtn;
+    int             menuBarHeight;
+    int             activeMenuIdx;
+
     HWND            hwndDriveBtns[MAX_DRIVE_SOURCES];
     uint32_t        drive_btn_count;
 
@@ -92,18 +100,24 @@ typedef struct AppState {
     HFONT           fontSearch;
     HFONT           fontSmall;
     HBRUSH          brHeaderBg;
+    HBRUSH          brMenuBg;
     HICON           hAppIcon;
 
     HIMAGELIST      sysImgList;
+    HIMAGELIST      sysImgListLarge;
     int             folderIconIdx;
     int             localDriveIconIdx;
     int             virtualDriveIconIdx;
     int             defaultFileIconIdx;
-    int             sysIconW;
-    int             sysIconH;
+    HICON           hFolderIcon;
+    HICON           hLocalDriveIcon;
+    HICON           hVirtualDriveIcon;
+    HICON           hDefaultFileIcon;
+    bool            iconUsingLarge;
     IconCacheSlot   iconCache[ICON_CACHE_SLOTS];
 
     /* Pure C Virtual ListView State (Zero comctl32 SysListView32 UIA hangs!) */
+    int             baseColWidths[VLIST_COL_COUNT];
     int             colWidths[VLIST_COL_COUNT];
     int             headerHeight;
     int             rowHeight;
@@ -163,8 +177,15 @@ typedef struct AppState {
 
 static AppState g_app;
 
+static inline int ui_zoom_pct(void) {
+    int z = (int)g_app.settings.ui_zoom_pct;
+    return (z >= 70 && z <= 200) ? z : 100;
+}
+
 static inline int dpi_scale(int px) {
-    return MulDiv(px, (int)(g_app.dpi ? g_app.dpi : 96), 96);
+    int d = (int)(g_app.dpi ? g_app.dpi : 96);
+    int v = MulDiv(MulDiv(px, d, 96), ui_zoom_pct(), 100);
+    return (px > 0 && v < 1) ? 1 : v;
 }
 
 static IndexJobCancel *job_cancel_create(void) {
@@ -223,15 +244,57 @@ static void action_open_settings(AppState *app);
 static void sync_menu_checkmarks(AppState *app);
 static void apply_global_hotkey(AppState *app, bool warn_on_fail);
 static void show_item_context_menu(AppState *app, POINT ptScreen);
+static void apply_ui_zoom(AppState *app, int new_pct, bool save_ini, bool force_refresh);
+static void open_top_menu_popup(AppState *app, int menu_idx);
+static HMENU build_main_menubar(void);
 
 /* =========================================================================
- * Zero-I/O System File Icon Cache
+ * Zero-I/O Scalable System File Icon Cache (Small 16px + Large 32px)
  * ========================================================================= */
 
 static void ensure_com_init(AppState *app) {
     if (!app->comInitialized) {
         if (SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) {
             app->comInitialized = true;
+        }
+    }
+}
+
+static HIMAGELIST active_icon_imglist(const AppState *app) {
+    if (app->iconUsingLarge && app->sysImgListLarge) return app->sysImgListLarge;
+    return app->sysImgList;
+}
+
+static void icon_cache_release_hicons(AppState *app) {
+    if (app->hFolderIcon)       { DestroyIcon(app->hFolderIcon);       app->hFolderIcon = NULL; }
+    if (app->hLocalDriveIcon)   { DestroyIcon(app->hLocalDriveIcon);   app->hLocalDriveIcon = NULL; }
+    if (app->hVirtualDriveIcon) { DestroyIcon(app->hVirtualDriveIcon); app->hVirtualDriveIcon = NULL; }
+    if (app->hDefaultFileIcon)  { DestroyIcon(app->hDefaultFileIcon);  app->hDefaultFileIcon = NULL; }
+    for (int i = 0; i < ICON_CACHE_SLOTS; i++) {
+        if (app->iconCache[i].hicon) {
+            DestroyIcon(app->iconCache[i].hicon);
+            app->iconCache[i].hicon = NULL;
+        }
+    }
+}
+
+static void icon_cache_refresh_resolution(AppState *app) {
+    if (!app->sysImgList) return;
+    bool want_large = (dpi_scale(16) > 18) && (app->sysImgListLarge != NULL);
+    if (app->hFolderIcon && want_large == app->iconUsingLarge) return;
+
+    icon_cache_release_hicons(app);
+    app->iconUsingLarge = want_large;
+    HIMAGELIST src = active_icon_imglist(app);
+    if (!src) return;
+
+    app->hFolderIcon       = ImageList_GetIcon(src, app->folderIconIdx,       ILD_TRANSPARENT);
+    app->hLocalDriveIcon   = ImageList_GetIcon(src, app->localDriveIconIdx,   ILD_TRANSPARENT);
+    app->hVirtualDriveIcon = ImageList_GetIcon(src, app->virtualDriveIconIdx, ILD_TRANSPARENT);
+    app->hDefaultFileIcon  = ImageList_GetIcon(src, app->defaultFileIconIdx,  ILD_TRANSPARENT);
+    for (int i = 0; i < ICON_CACHE_SLOTS; i++) {
+        if (app->iconCache[i].used) {
+            app->iconCache[i].hicon = ImageList_GetIcon(src, app->iconCache[i].icon_idx, ILD_TRANSPARENT);
         }
     }
 }
@@ -248,6 +311,12 @@ static void icon_cache_init(AppState *app) {
         SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES
     );
     app->folderIconIdx = sfi.iIcon;
+
+    ZeroMemory(&sfi, sizeof(sfi));
+    app->sysImgListLarge = (HIMAGELIST)SHGetFileInfoW(
+        L"folder", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
+        SHGFI_SYSICONINDEX | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES
+    );
 
     /* Prefer the official Windows Shell stock yellow folder icon (SIID_FOLDER) */
     SHSTOCKICONINFO sii;
@@ -281,20 +350,12 @@ static void icon_cache_init(AppState *app) {
     );
     app->defaultFileIconIdx = sfi.iIcon;
 
-    app->sysIconW = dpi_scale(16);
-    app->sysIconH = dpi_scale(16);
-    if (app->sysImgList) {
-        int cx = 0, cy = 0;
-        if (ImageList_GetIconSize(app->sysImgList, &cx, &cy) && cx > 0 && cy > 0) {
-            app->sysIconW = cx;
-            app->sysIconH = cy;
-        }
-    }
+    icon_cache_refresh_resolution(app);
 }
 
-static int icon_cache_get(AppState *app, const char *ext_u8, uint16_t ext_len, bool is_dir) {
-    if (is_dir) return app->folderIconIdx;
-    if (ext_len == 0 || ext_len >= 15) return app->defaultFileIconIdx;
+static HICON icon_cache_get_hicon(AppState *app, const char *ext_u8, uint16_t ext_len, bool is_dir) {
+    if (is_dir) return app->hFolderIcon;
+    if (ext_len == 0 || ext_len >= 15) return app->hDefaultFileIcon;
 
     char low[16];
     uint32_t h = 2166136261u;
@@ -323,12 +384,20 @@ static int icon_cache_get(AppState *app, const char *ext_u8, uint16_t ext_len, b
             }
             strcpy(s->ext, low);
             s->icon_idx = idx;
+            HIMAGELIST src = active_icon_imglist(app);
+            s->hicon = src ? ImageList_GetIcon(src, idx, ILD_TRANSPARENT) : NULL;
             s->used = true;
-            return idx;
+            return s->hicon ? s->hicon : app->hDefaultFileIcon;
         }
-        if (strcmp(s->ext, low) == 0) return s->icon_idx;
+        if (strcmp(s->ext, low) == 0) {
+            if (!s->hicon) {
+                HIMAGELIST src = active_icon_imglist(app);
+                if (src) s->hicon = ImageList_GetIcon(src, s->icon_idx, ILD_TRANSPARENT);
+            }
+            return s->hicon ? s->hicon : app->hDefaultFileIcon;
+        }
     }
-    return app->defaultFileIconIdx;
+    return app->hDefaultFileIcon;
 }
 
 /* =========================================================================
@@ -358,8 +427,9 @@ static void recreate_fonts(AppState *app) {
                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"맑은 고딕");
 
-    app->rowHeight    = dpi_scale(24);
-    app->headerHeight = dpi_scale(26);
+    app->rowHeight     = dpi_scale(24);
+    app->headerHeight  = dpi_scale(26);
+    app->menuBarHeight = dpi_scale(28);
 }
 
 static void update_status_bar(AppState *app) {
@@ -956,6 +1026,7 @@ static void action_show_help(AppState *app) {
         L"• 정규식:  regex:^src_.*\\.(c|h)$\n\n"
         L"[주요 단축키]\n"
         L"• %s : 어디서나 SuperFind 창 호출 (환경설정에서 변경 가능)\n"
+        L"• Ctrl + '+' / '-' / '0' (또는 Ctrl + 마우스 휠) : 메뉴·리본·아이콘·글자 확대/축소/100%%\n"
         L"• Ctrl + , : 환경설정 열기\n"
         L"• Enter : 파일/폴더 열기\n"
         L"• Ctrl + Enter : 파일이 있는 폴더 열기 및 선택\n"
@@ -1290,7 +1361,8 @@ static void action_open_settings(AppState *app) {
     /* Temporarily suspend global hotkey so user can freely press current hotkey inside capture box */
     UnregisterHotKey(app->hwndMain, HOTKEY_ID_GLOBAL);
 
-    settings_ui_show(app->hwndMain, app->hInst, app->dpi, &app->settings, on_settings_applied, app);
+    UINT eff_dpi = (UINT)MulDiv((int)(app->dpi ? app->dpi : 96), ui_zoom_pct(), 100);
+    settings_ui_show(app->hwndMain, app->hInst, eff_dpi, &app->settings, on_settings_applied, app);
 
     app->settingsOpen = false;
     apply_global_hotkey(app, false);
@@ -1596,8 +1668,7 @@ static void vlist_paint(AppState *app, HWND hwnd) {
             col_x[c] = col_x[c - 1] + app->colWidths[c - 1];
         }
 
-        int icon_w = (app->sysIconW > 0) ? app->sysIconW : dpi_scale(16);
-        int icon_h = (app->sysIconH > 0) ? app->sysIconH : dpi_scale(16);
+        int icon_sz = dpi_scale(16);
         int cell_pad = dpi_scale(6);
 
         for (int r = 0; r < vis; r++) {
@@ -1628,26 +1699,28 @@ static void vlist_paint(AppState *app, HWND hwnd) {
             const char *name_u8 = index_name_at(idx, fe->name_offset);
             bool is_dir = (fe->flags & ENTRY_FLAG_DIR) != 0;
 
-            /* Col 0: System File Icon + Highlighted Filename */
+            /* Col 0: Scalable System File/Folder Icon + Highlighted Filename */
             if (col_x[0] + app->colWidths[0] > 0 && col_x[0] < cw) {
                 int ix = col_x[0] + cell_pad;
-                int iy = y + (rh - icon_h) / 2;
+                int iy = y + (rh - icon_sz) / 2;
                 if (app->sysImgList) {
-                    int icon_idx;
+                    HICON hIc = NULL;
                     if (is_dir && fe->parent_idx == INDEX_NONE) {
                         bool is_virt_root = (fe->flags & ENTRY_FLAG_VIRTUAL) != 0 ||
                                             (fe->drive_id < idx->drive_count && idx->drives[fe->drive_id].is_virtual);
-                        icon_idx = is_virt_root ? app->virtualDriveIconIdx : app->localDriveIconIdx;
+                        hIc = is_virt_root ? app->hVirtualDriveIcon : app->hLocalDriveIcon;
                     } else {
-                        icon_idx = icon_cache_get(app, name_u8 + fe->ext_offset,
-                                                  (uint16_t)(fe->name_len - fe->ext_offset), is_dir);
+                        hIc = icon_cache_get_hicon(app, name_u8 + fe->ext_offset,
+                                                   (uint16_t)(fe->name_len - fe->ext_offset), is_dir);
                     }
-                    ImageList_Draw(app->sysImgList, icon_idx, hdcMem, ix, iy, ILD_TRANSPARENT);
+                    if (hIc) {
+                        DrawIconEx(hdcMem, ix, iy, hIc, icon_sz, icon_sz, 0, NULL, DI_NORMAL);
+                    }
                 }
 
                 wchar_t wname[512];
                 sw_utf8_to_utf16(name_u8, fe->name_len, wname, SW_ARRAY_LEN(wname));
-                RECT rcName = { ix + icon_w + dpi_scale(6), y, col_x[0] + app->colWidths[0] - cell_pad, y + rh };
+                RECT rcName = { ix + icon_sz + dpi_scale(6), y, col_x[0] + app->colWidths[0] - cell_pad, y + rh };
                 const wchar_t *hl = app->settings.highlight_matches ? res->highlight_term : NULL;
                 draw_highlighted_filename(hdcMem, rcName, wname, hl, app->optMatchCase, is_sel);
             }
@@ -1757,6 +1830,7 @@ static LRESULT CALLBACK vlist_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 { L"드라이브 / 구분", 175, HDF_LEFT  }
             };
             for (int c = 0; c < VLIST_COL_COUNT; c++) {
+                app->baseColWidths[c] = cols[c].width;
                 app->colWidths[c] = dpi_scale(cols[c].width);
                 HDITEMW hdi;
                 ZeroMemory(&hdi, sizeof(hdi));
@@ -1834,6 +1908,11 @@ static LRESULT CALLBACK vlist_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) {
+                int step = (delta > 0) ? 10 : -10;
+                apply_ui_zoom(app, ui_zoom_pct() + step, true, false);
+                return 0;
+            }
             int lines = -(delta / WHEEL_DELTA) * 3;
             app->topRow += lines;
             vlist_sync_scrollbars(app);
@@ -1915,6 +1994,8 @@ static LRESULT CALLBACK vlist_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         int w = nh->pitem->cxy;
                         if (w < dpi_scale(40)) w = dpi_scale(40);
                         app->colWidths[nh->iItem] = w;
+                        int eff_den = MulDiv((int)(app->dpi ? app->dpi : 96), ui_zoom_pct(), 100);
+                        if (eff_den > 0) app->baseColWidths[nh->iItem] = MulDiv(w, 96, eff_den);
                         vlist_sync_scrollbars(app);
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
@@ -1987,9 +2068,123 @@ static LRESULT CALLBACK vlist_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
  * Header Controls & Layout
  * ========================================================================= */
 
+static const wchar_t *const g_menu_labels[IDC_MENU_BTN_COUNT] = {
+    L"파일(F)", L"편집(E)", L"보기(V)", L"색인(I)", L"설정(S)", L"도움말(H)"
+};
+
 static const wchar_t *const g_cat_labels[IDC_CAT_COUNT] = {
     L"전체", L"폴더", L"문서", L"이미지", L"동영상", L"오디오", L"압축", L"코드"
 };
+
+static void draw_menu_bar_button(const DRAWITEMSTRUCT *dis, const wchar_t *text, bool active, bool is_zoom_btn) {
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+
+    FillRect(hdc, &rc, g_app.brMenuBg);
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+
+    if (active || pressed || is_zoom_btn) {
+        COLORREF bg = (active || pressed) ? COL_ACCENT_BLUE_BG : RGB(244, 246, 250);
+        COLORREF bd = (active || pressed) ? COL_ACCENT_BLUE    : RGB(214, 220, 232);
+        HBRUSH hBr  = CreateSolidBrush(bg);
+        HPEN   hPen = CreatePen(PS_SOLID, 1, bd);
+        HGDIOBJ oldB = SelectObject(hdc, hBr);
+        HGDIOBJ oldP = SelectObject(hdc, hPen);
+        int rad = dpi_scale(6);
+        RoundRect(hdc, rc.left + 1, rc.top + dpi_scale(2), rc.right - 1, rc.bottom - dpi_scale(2), rad, rad);
+        SelectObject(hdc, oldB);
+        SelectObject(hdc, oldP);
+        DeleteObject(hBr);
+        DeleteObject(hPen);
+    }
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, (active || pressed) ? COL_ACCENT_BLUE : COL_TEXT_MAIN);
+    HGDIOBJ oldF = SelectObject(hdc, is_zoom_btn ? g_app.fontBold : g_app.fontRegular);
+    DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, oldF);
+}
+
+static void open_top_menu_popup(AppState *app, int menu_idx) {
+    if (!app->hMenuBar || menu_idx < 0 || menu_idx >= IDC_MENU_BTN_COUNT) return;
+    HMENU hSub = GetSubMenu(app->hMenuBar, menu_idx);
+    if (!hSub) return;
+
+    RECT rcBtn = { 0 };
+    if (app->hwndMenuBtns[menu_idx]) {
+        GetWindowRect(app->hwndMenuBtns[menu_idx], &rcBtn);
+    } else {
+        GetWindowRect(app->hwndMain, &rcBtn);
+    }
+
+    app->activeMenuIdx = menu_idx;
+    if (app->hwndMenuBtns[menu_idx]) InvalidateRect(app->hwndMenuBtns[menu_idx], NULL, FALSE);
+    TrackPopupMenuEx(hSub, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+                     rcBtn.left, rcBtn.bottom, app->hwndMain, NULL);
+    app->activeMenuIdx = -1;
+    if (app->hwndMenuBtns[menu_idx]) InvalidateRect(app->hwndMenuBtns[menu_idx], NULL, FALSE);
+}
+
+static void apply_ui_zoom(AppState *app, int new_pct, bool save_ini, bool force_refresh) {
+    if (new_pct < 70)  new_pct = 70;
+    if (new_pct > 200) new_pct = 200;
+    if (!force_refresh && (uint32_t)new_pct == app->settings.ui_zoom_pct && app->fontRegular != NULL) {
+        return;
+    }
+
+    app->settings.ui_zoom_pct = (uint32_t)new_pct;
+    recreate_fonts(app);
+
+    /* Rebuild popup HMENUs so Windows invalidates cached WM_MEASUREITEM sizes and scales dropdown menus */
+    if (app->hMenuBar) {
+        DestroyMenu(app->hMenuBar);
+        app->hMenuBar = build_main_menubar();
+        sync_menu_checkmarks(app);
+    }
+    if (app->hwndZoomPctBtn) {
+        wchar_t zbuf[16];
+        _snwprintf(zbuf, SW_ARRAY_LEN(zbuf), L"%d%%", new_pct);
+        SetWindowTextW(app->hwndZoomPctBtn, zbuf);
+    }
+
+    if (app->hwndEdit)       SendMessageW(app->hwndEdit,       WM_SETFONT, (WPARAM)app->fontSearch,  TRUE);
+    if (app->hwndClearBtn)   SendMessageW(app->hwndClearBtn,   WM_SETFONT, (WPARAM)app->fontRegular, TRUE);
+    if (app->hwndAddDirBtn)  SendMessageW(app->hwndAddDirBtn,  WM_SETFONT, (WPARAM)app->fontSmall,   TRUE);
+    if (app->hwndReindexBtn) SendMessageW(app->hwndReindexBtn, WM_SETFONT, (WPARAM)app->fontSmall,   TRUE);
+    if (app->hwndHeader)     SendMessageW(app->hwndHeader,     WM_SETFONT, (WPARAM)app->fontSmall,   TRUE);
+    if (app->hwndStatus) {
+        SendMessageW(app->hwndStatus, WM_SETFONT, (WPARAM)app->fontSmall, TRUE);
+        SendMessageW(app->hwndStatus, SB_SETMINHEIGHT, (WPARAM)dpi_scale(22), 0);
+        SendMessageW(app->hwndStatus, WM_SIZE, 0, 0);
+    }
+    for (uint32_t i = 0; i < app->drive_btn_count; i++) {
+        if (app->hwndDriveBtns[i]) SendMessageW(app->hwndDriveBtns[i], WM_SETFONT, (WPARAM)app->fontSmall, TRUE);
+    }
+
+    if (app->sysImgList) {
+        icon_cache_refresh_resolution(app);
+    }
+
+    if (app->hwndHeader) {
+        for (int c = 0; c < VLIST_COL_COUNT; c++) {
+            int bw = app->baseColWidths[c] > 0 ? app->baseColWidths[c] : 120;
+            app->colWidths[c] = dpi_scale(bw);
+            HDITEMW hdi;
+            ZeroMemory(&hdi, sizeof(hdi));
+            hdi.mask = HDI_WIDTH;
+            hdi.cxy = app->colWidths[c];
+            Header_SetItem(app->hwndHeader, c, &hdi);
+        }
+    }
+
+    layout_main_window(app);
+    vlist_sync_scrollbars(app);
+    RedrawWindow(app->hwndMain, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+
+    if (save_ini) {
+        settings_save(&app->settings);
+    }
+}
 
 static void rebuild_drive_buttons(AppState *app) {
     for (uint32_t i = 0; i < app->drive_btn_count; i++) {
@@ -2035,6 +2230,7 @@ static void layout_main_window(AppState *app) {
     int ch = rc.bottom - rc.top;
     if (cw <= 0 || ch <= 0) return;
 
+    SendMessageW(app->hwndStatus, SB_SETMINHEIGHT, (WPARAM)dpi_scale(22), 0);
     SendMessageW(app->hwndStatus, WM_SIZE, 0, 0);
     RECT rcStatus = {0};
     GetWindowRect(app->hwndStatus, &rcStatus);
@@ -2046,13 +2242,42 @@ static void layout_main_window(AppState *app) {
     parts[2] = -1;
     SendMessageW(app->hwndStatus, SB_SETPARTS, 3, (LPARAM)parts);
 
-    int pad    = dpi_scale(10);
-    int gap    = dpi_scale(6);
-    int row1_y = dpi_scale(8);
+    /* Row 0: Scalable Integrated Menu Bar + Quick Zoom Controls */
+    int pad = dpi_scale(10);
+    int gap = dpi_scale(6);
+    int mb_h = app->menuBarHeight > 0 ? app->menuBarHeight : dpi_scale(28);
+    int mx = dpi_scale(6);
+    for (int i = 0; i < IDC_MENU_BTN_COUNT; i++) {
+        if (!app->hwndMenuBtns[i]) continue;
+        int mw = measure_pill_width(app->hwndMain, app->fontRegular, g_menu_labels[i], 18);
+        MoveWindow(app->hwndMenuBtns[i], mx, 0, mw, mb_h, TRUE);
+        mx += mw + dpi_scale(2);
+    }
+
+    int zbtn_w = dpi_scale(26);
+    int zpct_w = measure_pill_width(app->hwndMain, app->fontBold, L"200%", 14);
+    int zrx = cw - pad;
+    if (app->hwndZoomInBtn) {
+        zrx -= zbtn_w;
+        MoveWindow(app->hwndZoomInBtn, zrx, 0, zbtn_w, mb_h, TRUE);
+        zrx -= dpi_scale(3);
+    }
+    if (app->hwndZoomPctBtn) {
+        zrx -= zpct_w;
+        MoveWindow(app->hwndZoomPctBtn, zrx, 0, zpct_w, mb_h, TRUE);
+        zrx -= dpi_scale(3);
+    }
+    if (app->hwndZoomOutBtn) {
+        zrx -= zbtn_w;
+        MoveWindow(app->hwndZoomOutBtn, zrx, 0, zbtn_w, mb_h, TRUE);
+    }
+
+    /* Row 1: Search Edit + Action Buttons (dynamically measured for crisp scaling up to 200%) */
+    int row1_y = mb_h + dpi_scale(8);
     int row1_h = dpi_scale(32);
 
-    int btn_reidx_w = dpi_scale(78);
-    int btn_add_w   = dpi_scale(96);
+    int btn_reidx_w = measure_pill_width(app->hwndMain, app->fontSmall, L"↻ 재색인", 22);
+    int btn_add_w   = measure_pill_width(app->hwndMain, app->fontSmall, L"+ 경로 추가", 22);
     int btn_clr_w   = dpi_scale(34);
 
     int right_x = cw - pad;
@@ -2066,37 +2291,73 @@ static void layout_main_window(AppState *app) {
     MoveWindow(app->hwndClearBtn, right_x, row1_y, btn_clr_w, row1_h, TRUE);
 
     int edit_w = right_x - gap - pad;
-    if (edit_w < 80) edit_w = 80;
+    if (edit_w < dpi_scale(80)) edit_w = dpi_scale(80);
     MoveWindow(app->hwndEdit, pad, row1_y, edit_w, row1_h, TRUE);
 
+    /* Row 2: Category Filter Pills + Option Pills (auto-wraps cleanly at high zoom / narrow width!) */
     int row2_y = row1_y + row1_h + dpi_scale(7);
     int pill_h = dpi_scale(25);
-    int x = pad;
+    int cat_ws[IDC_CAT_COUNT];
+    int total_cat_w = 0;
     for (int i = 0; i < IDC_CAT_COUNT; i++) {
-        int pw = measure_pill_width(app->hwndMain, app->fontBold, g_cat_labels[i], 20);
-        MoveWindow(app->hwndCatBtns[i], x, row2_y, pw, pill_h, TRUE);
-        x += pw + dpi_scale(4);
+        cat_ws[i] = measure_pill_width(app->hwndMain, app->fontBold, g_cat_labels[i], 20);
+        total_cat_w += cat_ws[i] + dpi_scale(4);
     }
 
-    int rx = cw - pad;
-    struct { HWND hwnd; const wchar_t *txt; } opts[4] = {
-        { app->hwndOptRegex,   L"정규식 (.*)" },
-        { app->hwndOptPath,    L"전체 경로" },
-        { app->hwndOptCase,    L"대소문자 (Aa)" },
-        { app->hwndOptVirtual, L"★ 가상드라이브만" }
+    struct { HWND hwnd; const wchar_t *txt; int w; } opts[4] = {
+        { app->hwndOptRegex,   L"정규식 (.*)",    0 },
+        { app->hwndOptPath,    L"전체 경로",      0 },
+        { app->hwndOptCase,    L"대소문자 (Aa)",  0 },
+        { app->hwndOptVirtual, L"★ 가상드라이브만", 0 }
     };
+    int total_opt_w = 0;
     for (int i = 0; i < 4; i++) {
-        int ow = measure_pill_width(app->hwndMain, app->fontBold, opts[i].txt, 20);
-        rx -= ow;
-        MoveWindow(opts[i].hwnd, rx, row2_y, ow, pill_h, TRUE);
-        rx -= dpi_scale(5);
+        opts[i].w = measure_pill_width(app->hwndMain, app->fontBold, opts[i].txt, 20);
+        total_opt_w += opts[i].w + dpi_scale(5);
     }
 
-    int row3_y = row2_y + pill_h + dpi_scale(6);
+    int x = pad;
+    int cur_y = row2_y;
+    for (int i = 0; i < IDC_CAT_COUNT; i++) {
+        if (x > pad && x + cat_ws[i] > cw - pad) {
+            x = pad;
+            cur_y += pill_h + dpi_scale(5);
+        }
+        MoveWindow(app->hwndCatBtns[i], x, cur_y, cat_ws[i], pill_h, TRUE);
+        x += cat_ws[i] + dpi_scale(4);
+    }
+
+    bool same_row_opts = (cur_y == row2_y) && (pad + total_cat_w + dpi_scale(8) + total_opt_w + pad <= cw);
+    int opt_y = same_row_opts ? row2_y : (cur_y + pill_h + dpi_scale(5));
+    if (same_row_opts) {
+        int rx = cw - pad;
+        for (int i = 0; i < 4; i++) {
+            rx -= opts[i].w;
+            MoveWindow(opts[i].hwnd, rx, opt_y, opts[i].w, pill_h, TRUE);
+            rx -= dpi_scale(5);
+        }
+    } else {
+        int ox = pad;
+        for (int i = 3; i >= 0; i--) {
+            if (ox > pad && ox + opts[i].w > cw - pad) {
+                ox = pad;
+                opt_y += pill_h + dpi_scale(5);
+            }
+            MoveWindow(opts[i].hwnd, ox, opt_y, opts[i].w, pill_h, TRUE);
+            ox += opts[i].w + dpi_scale(5);
+        }
+    }
+
+    /* Row 3: Drive Filter Badges (auto-wraps cleanly) */
+    int row3_y = opt_y + pill_h + dpi_scale(6);
     int dx = pad;
     for (uint32_t i = 0; i < app->drive_btn_count; i++) {
         const wchar_t *btxt = app->driveMgr.sources[i].badge_text;
         int dw = measure_pill_width(app->hwndMain, app->fontBold, btxt, 24);
+        if (dx > pad && dx + dw > cw - pad) {
+            dx = pad;
+            row3_y += pill_h + dpi_scale(5);
+        }
         MoveWindow(app->hwndDriveBtns[i], dx, row3_y, dw, pill_h, TRUE);
         dx += dw + dpi_scale(5);
     }
@@ -2175,19 +2436,27 @@ static void setup_tray_icon(AppState *app) {
     app->trayAdded = Shell_NotifyIconW(NIM_ADD, &app->nid) != FALSE;
 }
 
+static void append_zoom_menu_item(HMENU hm, UINT id, const wchar_t *text) {
+    AppendMenuW(hm, MF_OWNERDRAW, id, text);
+}
+
+static void append_zoom_menu_sep(HMENU hm) {
+    AppendMenuW(hm, MF_OWNERDRAW | MF_SEPARATOR, 0, NULL);
+}
+
 static void show_item_context_menu(AppState *app, POINT ptScreen) {
     if (app->selectedRow < 0 || !app->currentResult || (uint32_t)app->selectedRow >= app->currentResult->count) return;
 
     HMENU hMenu = CreatePopupMenu();
-    AppendMenuW(hMenu, MF_STRING, IDM_OPEN_ITEM,      L"열기(&O)\tEnter");
-    AppendMenuW(hMenu, MF_STRING, IDM_OPEN_FOLDER,    L"파일 위치 열기(&F)\tCtrl+Enter");
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hMenu, MF_STRING, IDM_COPY_FULLPATH,  L"전체 경로 복사(&P)\tCtrl+Shift+C");
-    AppendMenuW(hMenu, MF_STRING, IDM_COPY_NAME,      L"파일 이름만 복사(&N)");
-    AppendMenuW(hMenu, MF_STRING, IDM_COPY_FILE,      L"파일 클립보드 복사(&C)\tCtrl+C");
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hMenu, MF_STRING, IDM_DELETE_RECYCLE, L"휴지통으로 삭제(&D)\tDel");
-    AppendMenuW(hMenu, MF_STRING, IDM_PROPERTIES,     L"속성(&R)\tAlt+Enter");
+    append_zoom_menu_item(hMenu, IDM_OPEN_ITEM,      L"열기(&O)\tEnter");
+    append_zoom_menu_item(hMenu, IDM_OPEN_FOLDER,    L"파일 위치 열기(&F)\tCtrl+Enter");
+    append_zoom_menu_sep(hMenu);
+    append_zoom_menu_item(hMenu, IDM_COPY_FULLPATH,  L"전체 경로 복사(&P)\tCtrl+Shift+C");
+    append_zoom_menu_item(hMenu, IDM_COPY_NAME,      L"파일 이름만 복사(&N)");
+    append_zoom_menu_item(hMenu, IDM_COPY_FILE,      L"파일 클립보드 복사(&C)\tCtrl+C");
+    append_zoom_menu_sep(hMenu);
+    append_zoom_menu_item(hMenu, IDM_DELETE_RECYCLE, L"휴지통으로 삭제(&D)\tDel");
+    append_zoom_menu_item(hMenu, IDM_PROPERTIES,     L"속성(&R)\tAlt+Enter");
 
     SetMenuDefaultItem(hMenu, IDM_OPEN_ITEM, FALSE);
     TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, ptScreen.x, ptScreen.y, 0, app->hwndMain, NULL);
@@ -2198,50 +2467,54 @@ static HMENU build_main_menubar(void) {
     HMENU bar = CreateMenu();
 
     HMENU mFile = CreatePopupMenu();
-    AppendMenuW(mFile, MF_STRING, IDM_OPEN_ITEM,     L"열기(&O)\tEnter");
-    AppendMenuW(mFile, MF_STRING, IDM_OPEN_FOLDER,   L"파일 위치 열기(&F)\tCtrl+Enter");
-    AppendMenuW(mFile, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(mFile, MF_STRING, IDM_EXPORT_CSV,    L"검색 결과 CSV로 내보내기(&E)...");
+    append_zoom_menu_item(mFile, IDM_OPEN_ITEM,     L"열기(&O)\tEnter");
+    append_zoom_menu_item(mFile, IDM_OPEN_FOLDER,   L"파일 위치 열기(&F)\tCtrl+Enter");
+    append_zoom_menu_sep(mFile);
+    append_zoom_menu_item(mFile, IDM_EXPORT_CSV,    L"검색 결과 CSV로 내보내기(&E)...");
     if (!sw_is_elevated()) {
-        AppendMenuW(mFile, MF_STRING, IDM_TOGGLE_ADMIN, L"관리자 권한으로 다시 실행 (NTFS MFT 초고속 모드)(&A)");
+        append_zoom_menu_item(mFile, IDM_TOGGLE_ADMIN, L"관리자 권한으로 다시 실행 (NTFS MFT 초고속 모드)(&A)");
     }
-    AppendMenuW(mFile, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(mFile, MF_STRING, IDM_HIDE_TO_TRAY,  L"시스템 트레이로 숨기기(&H)\tEsc");
-    AppendMenuW(mFile, MF_STRING, IDM_TRAY_EXIT,     L"완전히 종료(&X)");
+    append_zoom_menu_sep(mFile);
+    append_zoom_menu_item(mFile, IDM_HIDE_TO_TRAY,  L"시스템 트레이로 숨기기(&H)\tEsc");
+    append_zoom_menu_item(mFile, IDM_TRAY_EXIT,     L"완전히 종료(&X)");
 
     HMENU mEdit = CreatePopupMenu();
-    AppendMenuW(mEdit, MF_STRING, IDM_COPY_FULLPATH, L"전체 경로 복사(&P)\tCtrl+Shift+C");
-    AppendMenuW(mEdit, MF_STRING, IDM_COPY_NAME,     L"파일 이름만 복사(&N)");
-    AppendMenuW(mEdit, MF_STRING, IDM_COPY_FILE,     L"파일 클립보드 복사(&C)\tCtrl+C");
-    AppendMenuW(mEdit, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(mEdit, MF_STRING, IDM_FOCUS_SEARCH,  L"검색창으로 이동(&L)\tCtrl+F");
-    AppendMenuW(mEdit, MF_STRING, IDM_CLEAR_SEARCH,  L"검색어 지우기(&D)");
+    append_zoom_menu_item(mEdit, IDM_COPY_FULLPATH, L"전체 경로 복사(&P)\tCtrl+Shift+C");
+    append_zoom_menu_item(mEdit, IDM_COPY_NAME,     L"파일 이름만 복사(&N)");
+    append_zoom_menu_item(mEdit, IDM_COPY_FILE,     L"파일 클립보드 복사(&C)\tCtrl+C");
+    append_zoom_menu_sep(mEdit);
+    append_zoom_menu_item(mEdit, IDM_FOCUS_SEARCH,  L"검색창으로 이동(&L)\tCtrl+F");
+    append_zoom_menu_item(mEdit, IDM_CLEAR_SEARCH,  L"검색어 지우기(&D)");
 
     HMENU mView = CreatePopupMenu();
-    AppendMenuW(mView, MF_STRING, IDM_VIEW_TOPMOST,   L"항상 창 맨 위에 고정(&T)");
-    AppendMenuW(mView, MF_STRING, IDM_VIEW_HIDDEN,    L"숨김 파일 표시(&H)");
-    AppendMenuW(mView, MF_STRING, IDM_VIEW_HIGHLIGHT, L"검색어 하이라이트 표시(&L)");
-    AppendMenuW(mView, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(mView, MF_STRING, IDM_VIEW_VIRTUAL,   L"가상 드라이브만 보기(&V)");
-    AppendMenuW(mView, MF_STRING, IDM_VIEW_FULLPATH,  L"전체 경로 검색(&P)");
-    AppendMenuW(mView, MF_STRING, IDM_VIEW_CASE,      L"대소문자 구분(&C)");
-    AppendMenuW(mView, MF_STRING, IDM_VIEW_REGEX,     L"정규식 모드(&R)");
+    append_zoom_menu_item(mView, IDM_VIEW_ZOOM_IN,    L"화면 확대(&I)\tCtrl++");
+    append_zoom_menu_item(mView, IDM_VIEW_ZOOM_OUT,   L"화면 축소(&O)\tCtrl+-");
+    append_zoom_menu_item(mView, IDM_VIEW_ZOOM_RESET, L"기본 크기 100%(&0)\tCtrl+0");
+    append_zoom_menu_sep(mView);
+    append_zoom_menu_item(mView, IDM_VIEW_TOPMOST,    L"항상 창 맨 위에 고정(&T)");
+    append_zoom_menu_item(mView, IDM_VIEW_HIDDEN,     L"숨김 파일 표시(&H)");
+    append_zoom_menu_item(mView, IDM_VIEW_HIGHLIGHT,  L"검색어 하이라이트 표시(&L)");
+    append_zoom_menu_sep(mView);
+    append_zoom_menu_item(mView, IDM_VIEW_VIRTUAL,    L"가상 드라이브만 보기(&V)");
+    append_zoom_menu_item(mView, IDM_VIEW_FULLPATH,   L"전체 경로 검색(&P)");
+    append_zoom_menu_item(mView, IDM_VIEW_CASE,       L"대소문자 구분(&C)");
+    append_zoom_menu_item(mView, IDM_VIEW_REGEX,      L"정규식 모드(&R)");
 
     HMENU mIdx = CreatePopupMenu();
-    AppendMenuW(mIdx, MF_STRING, IDM_REINDEX_ALL,    L"백그라운드 전체 드라이브 재색인(&R)\tF5");
-    AppendMenuW(mIdx, MF_STRING, IDM_ADD_CUSTOM_DIR, L"가상/네트워크 폴더 경로 추가(&A)...");
+    append_zoom_menu_item(mIdx, IDM_REINDEX_ALL,    L"백그라운드 전체 드라이브 재색인(&R)\tF5");
+    append_zoom_menu_item(mIdx, IDM_ADD_CUSTOM_DIR, L"가상/네트워크 폴더 경로 추가(&A)...");
 
     HMENU mSettings = CreatePopupMenu();
-    AppendMenuW(mSettings, MF_STRING, IDM_OPEN_SETTINGS, L"환경설정(&P)...\tCtrl+,");
-    AppendMenuW(mSettings, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(mSettings, MF_STRING, IDM_SET_WATCHER,   L"실시간 파일 변경 감시 활성화(&W)");
-    AppendMenuW(mSettings, MF_STRING, IDM_SET_MIN_TRAY,  L"창 닫기 시 트레이로 최소화(&M)");
+    append_zoom_menu_item(mSettings, IDM_OPEN_SETTINGS, L"환경설정(&P)...\tCtrl+,");
+    append_zoom_menu_sep(mSettings);
+    append_zoom_menu_item(mSettings, IDM_SET_WATCHER,   L"실시간 파일 변경 감시 활성화(&W)");
+    append_zoom_menu_item(mSettings, IDM_SET_MIN_TRAY,  L"창 닫기 시 트레이로 최소화(&M)");
 
     HMENU mHelp = CreatePopupMenu();
-    AppendMenuW(mHelp, MF_STRING, IDM_HELP_SYNTAX,   L"검색 문법 및 단축키 안내(&H)\tF1");
-    AppendMenuW(mHelp, MF_STRING, IDM_CHECK_UPDATE,  L"업데이트 확인(&U)...");
-    AppendMenuW(mHelp, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(mHelp, MF_STRING, IDM_HELP_ABOUT,    L"SuperFind 정보(&A)");
+    append_zoom_menu_item(mHelp, IDM_HELP_SYNTAX,   L"검색 문법 및 단축키 안내(&H)\tF1");
+    append_zoom_menu_item(mHelp, IDM_CHECK_UPDATE,  L"업데이트 확인(&U)...");
+    append_zoom_menu_sep(mHelp);
+    append_zoom_menu_item(mHelp, IDM_HELP_ABOUT,    L"SuperFind 정보(&A)");
 
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)mFile,     L"파일(&F)");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)mEdit,     L"편집(&E)");
@@ -2281,10 +2554,28 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             ReleaseDC(hwnd, hdc);
 
             app->brHeaderBg = CreateSolidBrush(COL_BG_HEADER);
+            app->brMenuBg   = CreateSolidBrush(RGB(255, 255, 255));
+            app->activeMenuIdx = -1;
             recreate_fonts(app);
 
             DWORD cornerPref = 2;
             DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
+
+            /* Integrated Scalable Top Menu Bar Buttons + Quick Zoom Controls */
+            for (int i = 0; i < IDC_MENU_BTN_COUNT; i++) {
+                app->hwndMenuBtns[i] = CreateWindowExW(
+                    0, L"BUTTON", g_menu_labels[i], WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    0, 0, 60, 28, hwnd, (HMENU)(UINT_PTR)(IDC_MENU_BTN_BASE + i), app->hInst, NULL
+                );
+            }
+            wchar_t init_zoom[16];
+            _snwprintf(init_zoom, SW_ARRAY_LEN(init_zoom), L"%d%%", ui_zoom_pct());
+            app->hwndZoomOutBtn = CreateWindowExW(0, L"BUTTON", L"−", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                                  0, 0, 26, 28, hwnd, (HMENU)IDC_ZOOM_OUT_BTN, app->hInst, NULL);
+            app->hwndZoomPctBtn = CreateWindowExW(0, L"BUTTON", init_zoom, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                                  0, 0, 48, 28, hwnd, (HMENU)IDC_ZOOM_PCT_BTN, app->hInst, NULL);
+            app->hwndZoomInBtn  = CreateWindowExW(0, L"BUTTON", L"+", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                                  0, 0, 26, 28, hwnd, (HMENU)IDC_ZOOM_IN_BTN, app->hInst, NULL);
 
             app->hwndEdit = CreateWindowExW(
                 WS_EX_CLIENTEDGE, L"EDIT", L"",
@@ -2502,15 +2793,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_DPICHANGED: {
             app->dpi = HIWORD(wParam);
-            recreate_fonts(app);
-            SendMessageW(app->hwndEdit, WM_SETFONT, (WPARAM)app->fontSearch, TRUE);
-            SendMessageW(app->hwndHeader, WM_SETFONT, (WPARAM)app->fontSmall, TRUE);
-            SendMessageW(app->hwndStatus, WM_SETFONT, (WPARAM)app->fontSmall, TRUE);
             const RECT *suggested = (const RECT *)lParam;
             SetWindowPos(hwnd, NULL, suggested->left, suggested->top,
                          suggested->right - suggested->left, suggested->bottom - suggested->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            layout_main_window(app);
+            recreate_fonts(app);
+            apply_ui_zoom(app, ui_zoom_pct(), false, true);
             return 0;
         }
 
@@ -2519,11 +2807,20 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             RECT rc;
             GetClientRect(hwnd, &rc);
             FillRect(hdc, &rc, app->brHeaderBg);
+
+            /* Crisp white top menu bar strip + bottom hairline border */
+            int mb_h = app->menuBarHeight > 0 ? app->menuBarHeight : dpi_scale(28);
+            RECT rcMenuStrip = { 0, 0, rc.right, mb_h };
+            FillRect(hdc, &rcMenuStrip, app->brMenuBg);
+
+            HPEN pen = CreatePen(PS_SOLID, 1, COL_BORDER_LINE);
+            HGDIOBJ oldP = SelectObject(hdc, pen);
+            MoveToEx(hdc, 0, mb_h, NULL);
+            LineTo(hdc, rc.right, mb_h);
+
             RECT rcList;
             GetWindowRect(app->hwndList, &rcList);
             MapWindowPoints(HWND_DESKTOP, hwnd, (LPPOINT)&rcList, 2);
-            HPEN pen = CreatePen(PS_SOLID, 1, COL_BORDER_LINE);
-            HGDIOBJ oldP = SelectObject(hdc, pen);
             MoveToEx(hdc, 0, rcList.top - 1, NULL);
             LineTo(hdc, rc.right, rcList.top - 1);
             SelectObject(hdc, oldP);
@@ -2531,9 +2828,112 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 1;
         }
 
+        case WM_MEASUREITEM: {
+            MEASUREITEMSTRUCT *mis = (MEASUREITEMSTRUCT *)lParam;
+            if (mis->CtlType == ODT_MENU) {
+                const wchar_t *txt = (const wchar_t *)mis->itemData;
+                if (!txt) {
+                    mis->itemWidth  = dpi_scale(80);
+                    mis->itemHeight = dpi_scale(9);
+                    return TRUE;
+                }
+                HDC hdc = GetDC(hwnd);
+                HGDIOBJ oldF = SelectObject(hdc, app->fontRegular);
+                const wchar_t *tab = wcschr(txt, L'\t');
+                SIZE szL = {0}, szR = {0};
+                if (tab) {
+                    GetTextExtentPoint32W(hdc, txt, (int)(tab - txt), &szL);
+                    GetTextExtentPoint32W(hdc, tab + 1, (int)wcslen(tab + 1), &szR);
+                } else {
+                    GetTextExtentPoint32W(hdc, txt, (int)wcslen(txt), &szL);
+                }
+                SelectObject(hdc, oldF);
+                ReleaseDC(hwnd, hdc);
+
+                mis->itemWidth  = (UINT)(dpi_scale(32) + szL.cx + (szR.cx > 0 ? dpi_scale(28) + szR.cx : 0) + dpi_scale(14));
+                mis->itemHeight = (UINT)dpi_scale(26);
+                return TRUE;
+            }
+            break;
+        }
+
         case WM_DRAWITEM: {
             const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
+            if (dis->CtlType == ODT_MENU) {
+                HDC hdc = dis->hDC;
+                RECT rc = dis->rcItem;
+                const wchar_t *txt = (const wchar_t *)dis->itemData;
+
+                if (!txt) {
+                    HBRUSH brW = CreateSolidBrush(RGB(255, 255, 255));
+                    FillRect(hdc, &rc, brW);
+                    DeleteObject(brW);
+                    int cy = (rc.top + rc.bottom) / 2;
+                    HPEN hp = CreatePen(PS_SOLID, 1, COL_BORDER_LINE);
+                    HGDIOBJ oldP = SelectObject(hdc, hp);
+                    MoveToEx(hdc, rc.left + dpi_scale(8), cy, NULL);
+                    LineTo(hdc, rc.right - dpi_scale(8), cy);
+                    SelectObject(hdc, oldP);
+                    DeleteObject(hp);
+                    return TRUE;
+                }
+
+                bool selected = (dis->itemState & ODS_SELECTED) != 0;
+                bool checked  = (dis->itemState & ODS_CHECKED) != 0;
+                HBRUSH brBg = CreateSolidBrush(selected ? COL_ACCENT_BLUE_BG : RGB(255, 255, 255));
+                FillRect(hdc, &rc, brBg);
+                DeleteObject(brBg);
+
+                SetBkMode(hdc, TRANSPARENT);
+                HGDIOBJ oldF = SelectObject(hdc, app->fontRegular);
+                if (checked) {
+                    RECT rcChk = { rc.left + dpi_scale(6), rc.top, rc.left + dpi_scale(26), rc.bottom };
+                    SetTextColor(hdc, COL_ACCENT_BLUE);
+                    DrawTextW(hdc, L"✓", -1, &rcChk, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+
+                const wchar_t *tab = wcschr(txt, L'\t');
+                wchar_t left_buf[128] = {0};
+                if (tab) {
+                    size_t n = (size_t)(tab - txt);
+                    if (n >= SW_ARRAY_LEN(left_buf)) n = SW_ARRAY_LEN(left_buf) - 1;
+                    wcsncpy(left_buf, txt, n);
+                } else {
+                    wcsncpy(left_buf, txt, SW_ARRAY_LEN(left_buf) - 1);
+                }
+
+                RECT rcTxt = { rc.left + dpi_scale(28), rc.top, rc.right - dpi_scale(12), rc.bottom };
+                SetTextColor(hdc, selected ? COL_ACCENT_BLUE : COL_TEXT_MAIN);
+                DrawTextW(hdc, left_buf, -1, &rcTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                if (tab && tab[1]) {
+                    SetTextColor(hdc, selected ? COL_ACCENT_BLUE : COL_TEXT_SUB);
+                    DrawTextW(hdc, tab + 1, -1, &rcTxt, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+                SelectObject(hdc, oldF);
+                return TRUE;
+            }
+
             UINT id = dis->CtlID;
+            if (id >= IDC_MENU_BTN_BASE && id < IDC_MENU_BTN_BASE + IDC_MENU_BTN_COUNT) {
+                int midx = (int)(id - IDC_MENU_BTN_BASE);
+                draw_menu_bar_button(dis, g_menu_labels[midx], app->activeMenuIdx == midx, false);
+                return TRUE;
+            }
+            if (id == IDC_ZOOM_OUT_BTN) {
+                draw_menu_bar_button(dis, L"−", false, true);
+                return TRUE;
+            }
+            if (id == IDC_ZOOM_IN_BTN) {
+                draw_menu_bar_button(dis, L"+", false, true);
+                return TRUE;
+            }
+            if (id == IDC_ZOOM_PCT_BTN) {
+                wchar_t zbuf[16];
+                _snwprintf(zbuf, SW_ARRAY_LEN(zbuf), L"%d%%", ui_zoom_pct());
+                draw_menu_bar_button(dis, zbuf, ui_zoom_pct() != 100, true);
+                return TRUE;
+            }
             if (id >= IDC_CAT_BASE && id < IDC_CAT_BASE + IDC_CAT_COUNT) {
                 uint8_t cat = (uint8_t)(id - IDC_CAT_BASE);
                 draw_pill_button(dis, g_cat_labels[cat], app->selectedCat == cat, false);
@@ -2566,6 +2966,22 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 } else {
                     SetTimer(hwnd, TIMER_ID_SEARCH, delay, NULL);
                 }
+                return 0;
+            }
+            if (id >= IDC_MENU_BTN_BASE && id < IDC_MENU_BTN_BASE + IDC_MENU_BTN_COUNT) {
+                open_top_menu_popup(app, (int)(id - IDC_MENU_BTN_BASE));
+                return 0;
+            }
+            if (id == IDC_ZOOM_IN_BTN || id == IDM_VIEW_ZOOM_IN) {
+                apply_ui_zoom(app, ui_zoom_pct() + 10, true, false);
+                return 0;
+            }
+            if (id == IDC_ZOOM_OUT_BTN || id == IDM_VIEW_ZOOM_OUT) {
+                apply_ui_zoom(app, ui_zoom_pct() - 10, true, false);
+                return 0;
+            }
+            if (id == IDC_ZOOM_PCT_BTN || id == IDM_VIEW_ZOOM_RESET) {
+                apply_ui_zoom(app, 100, true, false);
                 return 0;
             }
             if (id == IDC_CLEAR_BTN || id == IDM_CLEAR_SEARCH) {
@@ -2736,7 +3152,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             for (uint32_t i = 0; i < app->drive_btn_count; i++) {
                 if (target == app->hwndDriveBtns[i] && app->driveMgr.sources[i].kind == DRIVE_KIND_CUSTOM) {
                     HMENU hm = CreatePopupMenu();
-                    AppendMenuW(hm, MF_STRING, 1, L"이 지정 경로 제거(&R)");
+                    append_zoom_menu_item(hm, 1, L"이 지정 경로 제거(&R)");
                     GetCursorPos(&pt);
                     int cmd = TrackPopupMenu(hm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
                     DestroyMenu(hm);
@@ -2888,6 +3304,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 SendMessageW(app->hwndEdit, EM_SETSEL, 0, -1);
                 return 0;
             }
+            if (wParam == 'F') { open_top_menu_popup(app, 0); return 0; }
+            if (wParam == 'E') { open_top_menu_popup(app, 1); return 0; }
+            if (wParam == 'V') { open_top_menu_popup(app, 2); return 0; }
+            if (wParam == 'I') { open_top_menu_popup(app, 3); return 0; }
+            if (wParam == 'S') { open_top_menu_popup(app, 4); return 0; }
+            if (wParam == 'H') { open_top_menu_popup(app, 5); return 0; }
             break;
 
         case WM_KEYDOWN:
@@ -2987,11 +3409,14 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 app->currentResult = NULL;
             }
 
+            icon_cache_release_hicons(app);
+            if (app->hMenuBar)    { DestroyMenu(app->hMenuBar); app->hMenuBar = NULL; }
             if (app->fontRegular) DeleteObject(app->fontRegular);
             if (app->fontBold)    DeleteObject(app->fontBold);
             if (app->fontSearch)  DeleteObject(app->fontSearch);
             if (app->fontSmall)   DeleteObject(app->fontSmall);
             if (app->brHeaderBg)  DeleteObject(app->brHeaderBg);
+            if (app->brMenuBg)    DeleteObject(app->brMenuBg);
 
             PostQuitMessage(0);
             return 0;
@@ -3073,7 +3498,7 @@ int ui_run_app(HINSTANCE hInstance, int nCmdShow, bool start_in_tray, bool force
         CW_USEDEFAULT, CW_USEDEFAULT,
         1180, 740,
         NULL,
-        g_app.hMenuBar,
+        NULL,
         hInstance,
         NULL
     );
@@ -3089,12 +3514,20 @@ int ui_run_app(HINSTANCE hInstance, int nCmdShow, bool start_in_tray, bool force
         UpdateWindow(hwnd);
     }
 
-    /* Register Win32 Accelerator Table so Ctrl+, / Ctrl+F / F5 / F1 work reliably even with Korean IME active */
+    /* Register Win32 Accelerator Table so Ctrl+, / Ctrl+F / Ctrl++ / Ctrl+- / Ctrl+0 / F5 / F1 work reliably even with Korean IME */
     ACCEL accels[] = {
-        { FVIRTKEY | FCONTROL, VK_OEM_COMMA, IDM_OPEN_SETTINGS },
-        { FVIRTKEY | FCONTROL, 'F',          IDM_FOCUS_SEARCH  },
-        { FVIRTKEY,            VK_F5,        IDM_REINDEX_ALL   },
-        { FVIRTKEY,            VK_F1,        IDM_HELP_SYNTAX   }
+        { FVIRTKEY | FCONTROL,           VK_OEM_COMMA, IDM_OPEN_SETTINGS   },
+        { FVIRTKEY | FCONTROL,           'F',          IDM_FOCUS_SEARCH    },
+        { FVIRTKEY | FCONTROL,           VK_OEM_PLUS,  IDM_VIEW_ZOOM_IN    },
+        { FVIRTKEY | FCONTROL | FSHIFT,  VK_OEM_PLUS,  IDM_VIEW_ZOOM_IN    },
+        { FVIRTKEY | FCONTROL,           VK_ADD,       IDM_VIEW_ZOOM_IN    },
+        { FVIRTKEY | FCONTROL,           VK_OEM_MINUS, IDM_VIEW_ZOOM_OUT   },
+        { FVIRTKEY | FCONTROL | FSHIFT,  VK_OEM_MINUS, IDM_VIEW_ZOOM_OUT   },
+        { FVIRTKEY | FCONTROL,           VK_SUBTRACT,  IDM_VIEW_ZOOM_OUT   },
+        { FVIRTKEY | FCONTROL,           '0',          IDM_VIEW_ZOOM_RESET },
+        { FVIRTKEY | FCONTROL,           VK_NUMPAD0,   IDM_VIEW_ZOOM_RESET },
+        { FVIRTKEY,                      VK_F5,        IDM_REINDEX_ALL     },
+        { FVIRTKEY,                      VK_F1,        IDM_HELP_SYNTAX     }
     };
     HACCEL hAccel = CreateAcceleratorTableW(accels, (int)SW_ARRAY_LEN(accels));
 
@@ -3111,6 +3544,20 @@ int ui_run_app(HINSTANCE hInstance, int nCmdShow, bool start_in_tray, bool force
             if (msg.wParam == VK_OEM_COMMA && ctrl && !shift && !alt) {
                 action_open_settings(&g_app);
                 continue;
+            }
+            if (ctrl && !alt) {
+                if (msg.wParam == VK_OEM_PLUS || msg.wParam == VK_ADD) {
+                    apply_ui_zoom(&g_app, ui_zoom_pct() + 10, true, false);
+                    continue;
+                }
+                if (msg.wParam == VK_OEM_MINUS || msg.wParam == VK_SUBTRACT) {
+                    apply_ui_zoom(&g_app, ui_zoom_pct() - 10, true, false);
+                    continue;
+                }
+                if ((msg.wParam == '0' || msg.wParam == VK_NUMPAD0) && !shift) {
+                    apply_ui_zoom(&g_app, 100, true, false);
+                    continue;
+                }
             }
         }
         TranslateMessage(&msg);
