@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.4.0/SuperFind-Setup-1.4.0-x64.exe"><strong>↓ Windows x64 설치 파일</strong></a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.4.0/SuperFind.exe">무설치 실행 파일</a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.4.0/sf.exe">명령줄 도구</a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/tag/v1.4.0">v1.4.0 릴리스 노트</a>
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.5.0/SuperFind-Setup-1.5.0-x64.exe"><strong>↓ Windows x64 설치 파일</strong></a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.5.0/SuperFind.exe">무설치 실행 파일</a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.5.0/sf.exe">명령줄 도구</a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/tag/v1.5.0">v1.5.0 릴리스 노트</a>
 </p>
 
 ---
@@ -67,7 +67,7 @@
 
 | 단축키 | 동작 |
 | --- | --- |
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | 검색창 열기 |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | 어디서나 검색창 열기/숨기기 (다른 앱 단축키 충돌 시 저수준 키보드 후크 자동 폴백 지원) |
 | <kbd>Enter</kbd> / <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | 파일 열기 / 파일 위치 열기 |
 | <kbd>Ctrl</kbd> + <kbd>C</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd> | 파일 복사 / 전체 경로 복사 |
 | <kbd>Esc</kbd> | 검색어 지우기, 한 번 더 누르면 트레이로 숨기기 |
@@ -128,4 +128,4 @@ Windows에서 Visual Studio C++ Build Tools와 Windows SDK를 설치한 뒤 프�
 | 명령 | 생성 파일 |
 | --- | --- |
 | `build.bat` | `SuperFind.exe`, `sf.exe` |
-| `build_installer.bat` | 실행 파일과 설치 프로그램 `dist\SuperFind-Setup-1.4.0-x64.exe` |
+| `build_installer.bat` | 실행 파일과 설치 프로그램 `dist\SuperFind-Setup-1.5.0-x64.exe` |

@@ -301,6 +301,20 @@ static bool perform_install(const InstallOpts *opts, wchar_t *err_msg, size_t er
 
     if (opts->enable_autostart) {
         sw_set_autostart_reg(exe_path, true);
+    } else if (g_su.isUpgrade) {
+        /* During /UPDATE patch, sync HKCU\Run if user has StartWithWindows=1 (default) in settings.ini */
+        wchar_t local_app[MAX_PATH] = {0};
+        bool want_auto = true;
+        if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, local_app)) && local_app[0]) {
+            wchar_t ini_path[MAX_PATH + 48];
+            _snwprintf(ini_path, SW_ARRAY_LEN(ini_path), L"%s\\SuperFind\\settings.ini", local_app);
+            if (GetFileAttributesW(ini_path) != INVALID_FILE_ATTRIBUTES) {
+                want_auto = GetPrivateProfileIntW(L"General", L"StartWithWindows", 1, ini_path) != 0;
+            }
+        }
+        if (want_auto) {
+            sw_set_autostart_reg(exe_path, true);
+        }
     }
 
     register_uninstall_entry(dir, hdr->total_raw_size);

@@ -90,13 +90,11 @@ void settings_load(AppSettings *s) {
             wcsncpy(s->exclude_dirs, excl_buf, SW_ARRAY_LEN(s->exclude_dirs) - 1);
             s->exclude_dirs[SW_ARRAY_LEN(s->exclude_dirs) - 1] = L'\0';
         }
-        /* Reflect actual Windows Registry state for auto-start when already configured */
-        s->start_with_windows = settings_query_autostart();
+        /* Self-heal Windows startup Run registry when StartWithWindows=1 is enabled in settings.ini */
+        settings_ensure_autostart_synced(s->start_with_windows, s->start_minimized);
     } else {
         /* First-time launch: apply & persist default auto-start and INI settings */
-        if (s->start_with_windows) {
-            settings_apply_autostart(true, s->start_minimized);
-        }
+        settings_ensure_autostart_synced(s->start_with_windows, s->start_minimized);
         settings_save(s);
     }
 }
@@ -166,15 +164,43 @@ bool settings_save(const AppSettings *s) {
     return true;
 }
 
+static bool is_running_from_temp_dir(const wchar_t *exe_path) {
+    wchar_t temp_dir[MAX_PATH] = {0};
+    if (!GetTempPathW(SW_ARRAY_LEN(temp_dir), temp_dir) || !temp_dir[0]) return false;
+    size_t tlen = wcslen(temp_dir);
+    return (tlen > 0 && _wcsnicmp(exe_path, temp_dir, tlen) == 0);
+}
+
+static bool extract_run_exe_path(const wchar_t *cmd, wchar_t *out_exe, size_t cap) {
+    if (!cmd || !cmd[0] || !out_exe || cap == 0) return false;
+    out_exe[0] = L'\0';
+    while (*cmd == L' ' || *cmd == L'\t') cmd++;
+    size_t i = 0;
+    if (*cmd == L'"') {
+        cmd++;
+        while (*cmd && *cmd != L'"' && i + 1 < cap) out_exe[i++] = *cmd++;
+    } else {
+        while (*cmd && *cmd != L' ' && *cmd != L'\t' && i + 1 < cap) out_exe[i++] = *cmd++;
+    }
+    out_exe[i] = L'\0';
+    return i > 0;
+}
+
 bool settings_query_autostart(void) {
     HKEY hKey = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_SUBKEY, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
         return false;
     }
-    DWORD type = 0, cb = 0;
-    LSTATUS st = RegQueryValueExW(hKey, RUN_REG_VALUE, NULL, &type, NULL, &cb);
+    wchar_t val[MAX_PATH + 64] = {0};
+    DWORD type = 0, cb = sizeof(val) - sizeof(wchar_t);
+    LSTATUS st = RegQueryValueExW(hKey, RUN_REG_VALUE, NULL, &type, (LPBYTE)val, &cb);
     RegCloseKey(hKey);
-    return (st == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && cb > 2);
+    if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || !val[0]) {
+        return false;
+    }
+    wchar_t reg_exe[MAX_PATH] = {0};
+    if (!extract_run_exe_path(val, reg_exe, SW_ARRAY_LEN(reg_exe))) return false;
+    return GetFileAttributesW(reg_exe) != INVALID_FILE_ATTRIBUTES;
 }
 
 bool settings_apply_autostart(bool enable, bool start_minimized) {
@@ -182,6 +208,9 @@ bool settings_apply_autostart(bool enable, bool start_minimized) {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_SUBKEY, 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
         return false;
     }
+    /* Remove any legacy SearchWin auto-start entry so it never duplicates/conflicts */
+    RegDeleteValueW(hKey, L"SearchWin");
+
     LSTATUS st;
     if (enable) {
         wchar_t exe[MAX_PATH] = {0};
@@ -200,6 +229,37 @@ bool settings_apply_autostart(bool enable, bool start_minimized) {
     }
     RegCloseKey(hKey);
     return st == ERROR_SUCCESS;
+}
+
+bool settings_ensure_autostart_synced(bool enable, bool start_minimized) {
+    wchar_t cur_exe[MAX_PATH] = {0};
+    if (!GetModuleFileNameW(NULL, cur_exe, MAX_PATH) || !cur_exe[0]) return false;
+    /* Never clobber user's Run registry when executing ephemeral binaries inside %TEMP% */
+    if (is_running_from_temp_dir(cur_exe)) return true;
+
+    if (!enable) {
+        return settings_apply_autostart(false, false);
+    }
+
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_SUBKEY, 0, KEY_QUERY_VALUE, &hKey) == ERROR_SUCCESS) {
+        wchar_t val[MAX_PATH + 64] = {0};
+        DWORD type = 0, cb = sizeof(val) - sizeof(wchar_t);
+        LSTATUS st = RegQueryValueExW(hKey, RUN_REG_VALUE, NULL, &type, (LPBYTE)val, &cb);
+        RegCloseKey(hKey);
+        if (st == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && val[0]) {
+            wchar_t reg_exe[MAX_PATH] = {0};
+            bool has_tray = sw_wcs_icontains(val, L"--tray");
+            if (extract_run_exe_path(val, reg_exe, SW_ARRAY_LEN(reg_exe)) &&
+                GetFileAttributesW(reg_exe) != INVALID_FILE_ATTRIBUTES &&
+                has_tray == start_minimized) {
+                /* Existing Run entry already points to a valid SuperFind.exe with matching tray mode */
+                return true;
+            }
+        }
+    }
+
+    return settings_apply_autostart(true, start_minimized);
 }
 
 bool settings_is_valid_hotkey_vk(UINT vk) {

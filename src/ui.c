@@ -19,6 +19,8 @@
 #define TIMER_ID_AUTO_UPDATE     4
 #define TIMER_ID_PERIODIC_UPDATE 5
 #define TIMER_ID_UPDATER_CLEANUP 6
+#define TIMER_ID_TRAY_RETRY      7
+#define TIMER_ID_HOTKEY_GUARD    8
 
 #define IDC_LIST_HEADER          1090
 #define SWLVM_GETITEMCOUNT       (WM_APP + 50)
@@ -167,7 +169,11 @@ typedef struct AppState {
     AppSettings     settings;
     NOTIFYICONDATAW nid;
     bool            trayAdded;
+    int             trayRetryCount;
+    UINT            msgTaskbarCreated;
     bool            hotkeyRegistered;
+    HHOOK           hLowLevelKeyHook;
+    bool            llHotkeyHeld;
     bool            settingsOpen;
     bool            comInitialized;
     UINT            livePulseMs;
@@ -1479,9 +1485,44 @@ static void start_update_apply(AppState *app, const UpdateReleaseInfo *info) {
     }
 }
 
+static LRESULT CALLBACK lowlevel_hotkey_proc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_app.hwndMain && !g_app.settingsOpen &&
+        g_app.settings.hotkey_enabled && g_app.settings.hotkey_vk != 0) {
+        const KBDLLHOOKSTRUCT *kbd = (const KBDLLHOOKSTRUCT *)lParam;
+        if (kbd && kbd->vkCode == g_app.settings.hotkey_vk) {
+            if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
+                g_app.llHotkeyHeld = false;
+            } else if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+                UINT mods = 0;
+                if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+                if (GetAsyncKeyState(VK_SHIFT)   & 0x8000) mods |= MOD_SHIFT;
+                if (GetAsyncKeyState(VK_MENU)    & 0x8000) mods |= MOD_ALT;
+                if ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) mods |= MOD_WIN;
+                if (mods == g_app.settings.hotkey_mods) {
+                    if (!g_app.llHotkeyHeld) {
+                        g_app.llHotkeyHeld = true;
+                        PostMessageW(g_app.hwndMain, WM_HOTKEY, HOTKEY_ID_GLOBAL, 0);
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+    return CallNextHookEx(g_app.hLowLevelKeyHook, nCode, wParam, lParam);
+}
+
+static void uninstall_ll_hotkey_hook(AppState *app) {
+    if (app->hLowLevelKeyHook) {
+        UnhookWindowsHookEx(app->hLowLevelKeyHook);
+        app->hLowLevelKeyHook = NULL;
+    }
+    app->llHotkeyHeld = false;
+}
+
 static void apply_global_hotkey(AppState *app, bool warn_on_fail) {
     if (!app->hwndMain) return;
     UnregisterHotKey(app->hwndMain, HOTKEY_ID_GLOBAL);
+    uninstall_ll_hotkey_hook(app);
     app->hotkeyRegistered = false;
 
     if (app->settings.hotkey_enabled && app->settings.hotkey_vk != 0) {
@@ -1492,14 +1533,20 @@ static void apply_global_hotkey(AppState *app, bool warn_on_fail) {
             app->settings.hotkey_vk
         );
         app->hotkeyRegistered = (ok != FALSE);
-        if (!ok && warn_on_fail) {
-            wchar_t hk_str[64];
-            settings_format_hotkey(app->settings.hotkey_mods, app->settings.hotkey_vk, hk_str, SW_ARRAY_LEN(hk_str));
-            wchar_t wmsg[256];
-            _snwprintf(wmsg, SW_ARRAY_LEN(wmsg),
-                       L"전역 단축키 '%s'를 등록할 수 없습니다.\n이미 다른 프로그램에서 사용 중인 단축키일 수 있습니다.",
-                       hk_str);
-            MessageBoxW(app->hwndMain, wmsg, L"단축키 등록 오류", MB_ICONWARNING);
+
+        /* Automatic seamless fallback: if another app already claimed RegisterHotKey (e.g. Ctrl+Shift+F),
+         * install a lightweight WH_KEYBOARD_LL hook so Ctrl+Shift+F ALWAYS works reliably! */
+        if (!app->hotkeyRegistered) {
+            app->hLowLevelKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, lowlevel_hotkey_proc, app->hInst, 0);
+            if (!app->hLowLevelKeyHook && warn_on_fail) {
+                wchar_t hk_str[64];
+                settings_format_hotkey(app->settings.hotkey_mods, app->settings.hotkey_vk, hk_str, SW_ARRAY_LEN(hk_str));
+                wchar_t wmsg[256];
+                _snwprintf(wmsg, SW_ARRAY_LEN(wmsg),
+                           L"전역 단축키 '%s'를 등록할 수 없습니다.\n이미 다른 프로그램에서 사용 중인 단축키일 수 있습니다.",
+                           hk_str);
+                MessageBoxW(app->hwndMain, wmsg, L"단축키 등록 오류", MB_ICONWARNING);
+            }
         }
     }
 
@@ -1531,21 +1578,13 @@ static void sync_menu_checkmarks(AppState *app) {
 static bool on_settings_applied(const AppSettings *new_s, bool index_changed, void *userdata) {
     AppState *app = (AppState *)userdata;
 
-    /* Test new hotkey availability before saving */
+    /* Verify new hotkey availability (RegisterHotKey or WH_KEYBOARD_LL fallback) */
     if (new_s->hotkey_enabled && new_s->hotkey_vk != 0) {
         BOOL ok = RegisterHotKey(app->hwndMain, HOTKEY_ID_GLOBAL, new_s->hotkey_mods | MOD_NOREPEAT, new_s->hotkey_vk);
-        if (!ok) {
-            wchar_t hk_str[64];
-            settings_format_hotkey(new_s->hotkey_mods, new_s->hotkey_vk, hk_str, SW_ARRAY_LEN(hk_str));
-            wchar_t wmsg[256];
-            _snwprintf(wmsg, SW_ARRAY_LEN(wmsg),
-                       L"단축키 '%s'는 이미 다른 프로그램에서 사용 중입니다.\n다른 단축키 조합을 선택해 주세요.",
-                       hk_str);
-            MessageBoxW(GetActiveWindow(), wmsg, L"단축키 충돌", MB_ICONWARNING);
-            return false;
+        if (ok) {
+            /* Keep unregistered while Settings dialog remains open so HotkeyBox can capture cleanly */
+            UnregisterHotKey(app->hwndMain, HOTKEY_ID_GLOBAL);
         }
-        /* Keep unregistered while Settings dialog remains open so HotkeyBox can capture cleanly */
-        UnregisterHotKey(app->hwndMain, HOTKEY_ID_GLOBAL);
     }
 
     bool hidden_changed  = (app->settings.show_hidden_files != new_s->show_hidden_files);
@@ -1604,8 +1643,9 @@ static void action_open_settings(AppState *app) {
     if (app->settingsOpen) return;
     app->settingsOpen = true;
 
-    /* Temporarily suspend global hotkey so user can freely press current hotkey inside capture box */
+    /* Temporarily suspend global hotkey & fallback hook so user can freely press current hotkey inside capture box */
     UnregisterHotKey(app->hwndMain, HOTKEY_ID_GLOBAL);
+    uninstall_ll_hotkey_hook(app);
 
     UINT eff_dpi = (UINT)MulDiv((int)(app->dpi ? app->dpi : 96), ui_zoom_pct(), 100);
     settings_ui_show(app->hwndMain, app->hInst, eff_dpi, &app->settings, on_settings_applied, app);
@@ -2654,13 +2694,35 @@ static LRESULT CALLBACK search_edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wP
  * ========================================================================= */
 
 static void show_and_focus_window(AppState *app) {
-    if (IsIconic(app->hwndMain)) ShowWindow(app->hwndMain, SW_RESTORE);
-    else ShowWindow(app->hwndMain, SW_SHOW);
-    SetWindowPos(app->hwndMain, app->settings.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
-                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-    SetForegroundWindow(app->hwndMain);
+    HWND hwnd = app->hwndMain;
+    if (!hwnd) return;
+
+    /* Reliably break Windows 11 foreground-lock when restoring from system tray via Ctrl+Shift+F */
+    HWND fg = GetForegroundWindow();
+    DWORD fgTid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+    DWORD myTid = GetCurrentThreadId();
+    bool attached = false;
+    if (fgTid && fgTid != myTid) {
+        attached = AttachThreadInput(fgTid, myTid, TRUE) != FALSE;
+    }
+
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    else ShowWindow(hwnd, SW_SHOW);
+
+    /* Pulse TOPMOST to guarantee window rises above all other apps cleanly */
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    if (!app->settings.always_on_top) {
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    }
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
     SetFocus(app->hwndEdit);
     SendMessageW(app->hwndEdit, EM_SETSEL, 0, -1);
+
+    if (attached) {
+        AttachThreadInput(fgTid, myTid, FALSE);
+    }
 }
 
 static void setup_tray_icon(AppState *app) {
@@ -2680,6 +2742,13 @@ static void setup_tray_icon(AppState *app) {
     _snwprintf(app->nid.szTip, SW_ARRAY_LEN(app->nid.szTip),
                L"SuperFind — 초고속 파일 & 가상드라이브 검색 (%s)", hk_str);
     app->trayAdded = Shell_NotifyIconW(NIM_ADD, &app->nid) != FALSE;
+    if (app->trayAdded) {
+        KillTimer(app->hwndMain, TIMER_ID_TRAY_RETRY);
+        app->trayRetryCount = 0;
+    } else if (app->trayRetryCount < 15) {
+        app->trayRetryCount++;
+        SetTimer(app->hwndMain, TIMER_ID_TRAY_RETRY, 2000, NULL);
+    }
 }
 
 static void append_zoom_menu_item(HMENU hm, UINT id, const wchar_t *text) {
@@ -2781,9 +2850,18 @@ static HMENU build_main_menubar(void) {
 static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     AppState *app = &g_app;
 
+    /* Automatically restore system tray icon if explorer.exe restarts */
+    if (app->msgTaskbarCreated != 0 && msg == app->msgTaskbarCreated) {
+        app->trayAdded = false;
+        app->trayRetryCount = 0;
+        setup_tray_icon(app);
+        return 0;
+    }
+
     switch (msg) {
         case WM_CREATE: {
             app->hwndMain = hwnd;
+            app->msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
             /* 1. Register global hotkey & start background indexer FIRST for minimum cold-boot latency! */
             app->optVirtualOnly = app->settings.default_virtual_only;
@@ -2908,6 +2986,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             PostMessageW(hwnd, WM_APP_INIT_TRAY, 0, 0);
             /* Delayed 2-second cleanup of temp updater helpers & portable .old backups */
             SetTimer(hwnd, TIMER_ID_UPDATER_CLEANUP, 2000, NULL);
+            /* Periodic guard ensures Ctrl+Shift+F hotkey stays active (upgrades fallback -> RegisterHotKey when free) */
+            SetTimer(hwnd, TIMER_ID_HOTKEY_GUARD, 15000, NULL);
             if (app->settings.auto_check_updates) {
                 SetTimer(hwnd, TIMER_ID_AUTO_UPDATE, 3000, NULL);
                 SetTimer(hwnd, TIMER_ID_PERIODIC_UPDATE, 6u * 3600u * 1000u, NULL);
@@ -3427,6 +3507,28 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 trigger_search(app);
                 return 0;
             }
+            if (wParam == TIMER_ID_TRAY_RETRY) {
+                KillTimer(hwnd, TIMER_ID_TRAY_RETRY);
+                if (!app->trayAdded) {
+                    setup_tray_icon(app);
+                }
+                return 0;
+            }
+            if (wParam == TIMER_ID_HOTKEY_GUARD) {
+                if (!app->settingsOpen && app->settings.hotkey_enabled && app->settings.hotkey_vk != 0 && !app->hotkeyRegistered) {
+                    /* Try upgrading to native RegisterHotKey; keep WH_KEYBOARD_LL fallback active if still claimed */
+                    BOOL ok = RegisterHotKey(hwnd, HOTKEY_ID_GLOBAL,
+                                             app->settings.hotkey_mods | MOD_NOREPEAT,
+                                             app->settings.hotkey_vk);
+                    if (ok) {
+                        app->hotkeyRegistered = true;
+                        uninstall_ll_hotkey_hook(app);
+                    } else if (!app->hLowLevelKeyHook) {
+                        app->hLowLevelKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, lowlevel_hotkey_proc, app->hInst, 0);
+                    }
+                }
+                return 0;
+            }
             if (wParam == TIMER_ID_UPDATER_CLEANUP) {
                 KillTimer(hwnd, TIMER_ID_UPDATER_CLEANUP);
                 HANDLE hc = CreateThread(NULL, 0, updater_delayed_cleanup_thread, NULL, 0, NULL);
@@ -3675,13 +3777,21 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             break;
 
+        case WM_QUERYENDSESSION:
+            return TRUE;
+
+        case WM_ENDSESSION:
+            if (wParam) {
+                DestroyWindow(hwnd);
+            }
+            return 0;
+
         case WM_CLOSE:
             if (app->settings.minimize_to_tray && !(GetKeyState(VK_SHIFT) & 0x8000)) {
                 if (!app->trayAdded) setup_tray_icon(app);
-                if (app->trayAdded) {
-                    hide_to_tray_or_apply_update(app);
-                    return 0;
-                }
+                /* Always keep resident in tray on Close (X) even if Explorer tray icon is still initializing */
+                hide_to_tray_or_apply_update(app);
+                return 0;
             }
             DestroyWindow(hwnd);
             return 0;
@@ -3694,6 +3804,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             ipc_stop_server(app);
             if (app->hotkeyRegistered) UnregisterHotKey(hwnd, HOTKEY_ID_GLOBAL);
+            uninstall_ll_hotkey_hook(app);
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 app->trayAdded = false;

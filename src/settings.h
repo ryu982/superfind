@@ -43,6 +43,7 @@ bool settings_save(const AppSettings *s);
 
 /* Sync HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SuperFind */
 bool settings_apply_autostart(bool enable, bool start_minimized);
+bool settings_ensure_autostart_synced(bool enable, bool start_minimized);
 bool settings_query_autostart(void);
 
 /* Format (mods, vk) into human-readable shortcut text e.g. "Ctrl+Shift+F" */
