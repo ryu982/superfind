@@ -4,6 +4,6 @@
 #include "common.h"
 
 /* Launch the native Win32 SuperFind GUI application */
-int ui_run_app(HINSTANCE hInstance, int nCmdShow, bool start_in_tray, bool force_show);
+int ui_run_app(HINSTANCE hInstance, int nCmdShow, const wchar_t *raw_cmdline);
 
 #endif /* SUPERFIND_UI_H */

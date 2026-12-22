@@ -18,6 +18,7 @@
 #define TIMER_ID_LIVE_PULSE      3
 #define TIMER_ID_AUTO_UPDATE     4
 #define TIMER_ID_PERIODIC_UPDATE 5
+#define TIMER_ID_UPDATER_CLEANUP 6
 
 #define IDC_LIST_HEADER          1090
 #define SWLVM_GETITEMCOUNT       (WM_APP + 50)
@@ -26,6 +27,7 @@
 #define WM_APP_UPDATE_PROGRESS   (WM_APP + 22)
 #define WM_APP_UPDATE_APPLY_DONE (WM_APP + 23)
 #define WM_APP_UPDATE_STAGED     (WM_APP + 24)
+#define WM_APP_IPC_ACTIVATE      (WM_APP + 25)
 
 /* Modern Clean Color Palette */
 #define COL_BG_HEADER           RGB(246, 248, 252)
@@ -172,6 +174,13 @@ typedef struct AppState {
     volatile LONG   updateBusy;
     StagedUpdate    stagedUpdate;
     bool            silentPatchLaunched;
+    bool            updatingShutdown;
+    bool            relaunchFocus;
+    wchar_t         startupQueryArg[512];
+    HANDLE          hSingleInstanceMutex;
+    HANDLE          hIpcThread;
+    HANDLE          hIpcStopEvent;
+    volatile LONG   ipcStopped;
     WNDPROC         origEditProc;
 } AppState;
 
@@ -1033,6 +1042,7 @@ static void action_show_help(AppState *app) {
         L"• Ctrl + Shift + C : 전체 경로 복사\n"
         L"• Ctrl + C : 파일을 클립보드에 복사\n"
         L"• Alt + Enter : 파일 속성 보기\n"
+        L"• Ctrl + Q : 완전히 종료\n"
         L"• F5 : 백그라운드 전체 드라이브 재색인",
         hk_str
     );
@@ -1074,9 +1084,193 @@ typedef struct UpdateApplyJob {
 } UpdateApplyJob;
 
 typedef struct UpdateApplyResult {
-    bool    ok;
-    wchar_t error_msg[256];
+    bool         ok;
+    bool         restart_in_tray;
+    StagedUpdate staged;
+    wchar_t      error_msg[256];
 } UpdateApplyResult;
+
+/* =========================================================================
+ * Single-Instance Named Pipe IPC (Immediately Stopped on Update Shutdown!)
+ * ========================================================================= */
+
+static void parse_cli_flags_and_query(
+    const wchar_t *raw_cmdline,
+    bool          *out_tray,
+    bool          *out_show,
+    bool          *out_relaunch_focus,
+    wchar_t       *out_query,
+    size_t         query_cap
+) {
+    if (out_tray) *out_tray = false;
+    if (out_show) *out_show = false;
+    if (out_relaunch_focus) *out_relaunch_focus = false;
+    if (out_query && query_cap > 0) out_query[0] = L'\0';
+    if (!raw_cmdline || !raw_cmdline[0]) return;
+
+    size_t len = wcslen(raw_cmdline);
+    wchar_t *full = (wchar_t *)malloc((len + 32u) * sizeof(wchar_t));
+    if (!full) return;
+    _snwprintf(full, len + 32u, L"SuperFind.exe %s", raw_cmdline);
+
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(full, &argc);
+    free(full);
+    if (!argv) return;
+
+    for (int i = 1; i < argc; i++) {
+        if (_wcsicmp(argv[i], L"--tray") == 0) {
+            if (out_tray) *out_tray = true;
+        } else if (_wcsicmp(argv[i], L"--show") == 0) {
+            if (out_show) *out_show = true;
+        } else if (_wcsicmp(argv[i], L"--relaunch-focus") == 0) {
+            if (out_relaunch_focus) *out_relaunch_focus = true;
+            if (out_show) *out_show = true;
+        } else if (_wcsicmp(argv[i], L"--no-startup-update") == 0) {
+            /* handled at startup */
+        } else if (argv[i][0] != L'-' && out_query && query_cap > 0 && out_query[0] == L'\0') {
+            wcsncpy(out_query, argv[i], query_cap - 1);
+            out_query[query_cap - 1] = L'\0';
+        }
+    }
+    LocalFree(argv);
+}
+
+static DWORD WINAPI ipc_server_thread_proc(LPVOID param) {
+    AppState *app = (AppState *)param;
+    HANDLE hEv = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!hEv) return 0;
+
+    while (InterlockedCompareExchange(&app->ipcStopped, 0, 0) == 0) {
+        HANDLE hPipe = CreateNamedPipeW(
+            SF_SINGLE_INST_PIPE,
+            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            4, 0, 4096, 0, NULL
+        );
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            if (WaitForSingleObject(app->hIpcStopEvent, 150) == WAIT_OBJECT_0) break;
+            continue;
+        }
+
+        OVERLAPPED ov;
+        ZeroMemory(&ov, sizeof(ov));
+        ResetEvent(hEv);
+        ov.hEvent = hEv;
+
+        BOOL connected = ConnectNamedPipe(hPipe, &ov);
+        if (!connected) {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = { app->hIpcStopEvent, hEv };
+                DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (w == WAIT_OBJECT_0) {
+                    CancelIoEx(hPipe, &ov);
+                    CloseHandle(hPipe);
+                    break;
+                }
+                connected = (w == WAIT_OBJECT_0 + 1);
+            } else if (err == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            }
+        }
+
+        if (connected && InterlockedCompareExchange(&app->ipcStopped, 0, 0) == 0) {
+            char buf[2048];
+            ZeroMemory(buf, sizeof(buf));
+            OVERLAPPED ovRead;
+            ZeroMemory(&ovRead, sizeof(ovRead));
+            ResetEvent(hEv);
+            ovRead.hEvent = hEv;
+            DWORD got = 0;
+            BOOL rok = ReadFile(hPipe, buf, (DWORD)(sizeof(buf) - 1), &got, &ovRead);
+            if (!rok && GetLastError() == ERROR_IO_PENDING) {
+                HANDLE waits[2] = { app->hIpcStopEvent, hEv };
+                if (WaitForMultipleObjects(2, waits, FALSE, 500) == WAIT_OBJECT_0 + 1) {
+                    GetOverlappedResult(hPipe, &ovRead, &got, FALSE);
+                } else {
+                    CancelIoEx(hPipe, &ovRead);
+                    got = 0;
+                }
+            }
+            buf[got] = '\0';
+
+            if (InterlockedCompareExchange(&app->ipcStopped, 0, 0) == 0 && app->hwndMain) {
+                wchar_t *wargs = (wchar_t *)calloc(1024, sizeof(wchar_t));
+                if (wargs) {
+                    if (got > 0) sw_utf8_to_utf16(buf, (int)got, wargs, 1024);
+                    if (!PostMessageW(app->hwndMain, WM_APP_IPC_ACTIVATE, 0, (LPARAM)wargs)) {
+                        free(wargs);
+                    }
+                }
+            }
+        }
+
+        DisconnectNamedPipe(hPipe);
+        CloseHandle(hPipe);
+    }
+
+    CloseHandle(hEv);
+    return 0;
+}
+
+static void ipc_start_server(AppState *app) {
+    if (app->hIpcThread) return;
+    InterlockedExchange(&app->ipcStopped, 0);
+    app->hIpcStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (app->hIpcStopEvent) {
+        app->hIpcThread = CreateThread(NULL, 0, ipc_server_thread_proc, app, 0, NULL);
+    }
+}
+
+static void ipc_stop_server(AppState *app) {
+    InterlockedExchange(&app->ipcStopped, 1);
+    if (app->hIpcStopEvent) {
+        SetEvent(app->hIpcStopEvent);
+    }
+    if (app->hIpcThread) {
+        WaitForSingleObject(app->hIpcThread, 500);
+        CloseHandle(app->hIpcThread);
+        app->hIpcThread = NULL;
+    }
+    if (app->hIpcStopEvent) {
+        CloseHandle(app->hIpcStopEvent);
+        app->hIpcStopEvent = NULL;
+    }
+}
+
+static bool ipc_send_to_existing_instance(const wchar_t *raw_cmdline) {
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        hPipe = CreateFileW(SF_SINGLE_INST_PIPE, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (hPipe != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(SF_SINGLE_INST_PIPE, 200);
+        } else {
+            return false;
+        }
+    }
+    if (hPipe == INVALID_HANDLE_VALUE) return false;
+
+    char u8[2048] = {0};
+    int len = 0;
+    if (raw_cmdline && raw_cmdline[0]) {
+        len = WideCharToMultiByte(CP_UTF8, 0, raw_cmdline, -1, u8, (int)sizeof(u8) - 1, NULL, NULL);
+        if (len > 0) len--; /* exclude NUL */
+    }
+    DWORD written = 0;
+    WriteFile(hPipe, u8, (DWORD)(len > 0 ? len : 1), &written, NULL);
+    FlushFileBuffers(hPipe);
+    CloseHandle(hPipe);
+    return true;
+}
+
+static DWORD WINAPI updater_delayed_cleanup_thread(LPVOID param) {
+    (void)param;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    updater_cleanup_temp_files();
+    return 0;
+}
 
 static DWORD WINAPI update_check_thread_proc(LPVOID param) {
     UpdateCheckJob *job = (UpdateCheckJob *)param;
@@ -1085,9 +1279,6 @@ static DWORD WINAPI update_check_thread_proc(LPVOID param) {
     free(job);
 
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-
-    /* Quietly remove leftover %TEMP%\SuperFind-Update-*.exe files from prior patches */
-    updater_cleanup_temp_files();
 
     UpdateReleaseInfo *res = (UpdateReleaseInfo *)calloc(1, sizeof(UpdateReleaseInfo));
     if (!res) {
@@ -1099,7 +1290,7 @@ static DWORD WINAPI update_check_thread_proc(LPVOID param) {
     res->manual_trigger = manual;
 
     if (!manual) {
-        /* Silent submarine auto-patch: download + SHA-256 verify completely in background (0 popups!) */
+        /* Silent submarine auto-patch: download + SHA-256 verify + pending_update.json completely in background */
         if (res->status == UPDATE_STATUS_AVAILABLE && !updater_should_skip_silent_retry(res->latest_version)) {
             StagedUpdate *st = (StagedUpdate *)calloc(1, sizeof(StagedUpdate));
             if (st) {
@@ -1127,22 +1318,76 @@ static DWORD WINAPI update_check_thread_proc(LPVOID param) {
     return 0;
 }
 
-static bool apply_staged_update_silently(AppState *app, bool restart_after, bool restart_in_tray) {
-    if (!app->stagedUpdate.ready || app->silentPatchLaunched) return false;
+static bool load_staged_from_disk_if_needed(AppState *app) {
+    if (app->stagedUpdate.ready) return true;
+    StagedUpdate pend;
+    if (!updater_load_pending(&pend)) return false;
+    if (updater_compare_versions(pend.version, SF_VERSION_STR_W) <= 0) {
+        updater_clear_pending();
+        return false;
+    }
+    wchar_t cur_exe[MAX_PATH] = {0};
+    GetModuleFileNameW(NULL, cur_exe, MAX_PATH);
+    if (pend.target_exe[0] && _wcsicmp(pend.target_exe, cur_exe) != 0) {
+        return false;
+    }
+    if (GetFileAttributesW(pend.file_path) == INVALID_FILE_ATTRIBUTES) {
+        updater_clear_pending();
+        return false;
+    }
+    app->stagedUpdate = pend;
+    return true;
+}
+
+static bool apply_staged_update_via_helper(
+    AppState *app,
+    bool      restart_after,
+    bool      restart_in_tray,
+    bool      show_progress
+) {
+    if (app->silentPatchLaunched) return false;
+    if (!load_staged_from_disk_if_needed(app)) return false;
+
+    /* 1. Immediately stop single-instance Named Pipe IPC so rapid re-clicks never hit the dying process! */
+    app->updatingShutdown = true;
+    ipc_stop_server(app);
+
+    /* 2. Persist current search query & filter flags for --relaunch-focus session restoration */
+    if (restart_after) {
+        UpdateSessionState sess;
+        ZeroMemory(&sess, sizeof(sess));
+        if (app->hwndEdit) GetWindowTextW(app->hwndEdit, sess.query, SW_ARRAY_LEN(sess.query));
+        sess.selected_cat = app->selectedCat;
+        sess.opt_virtual  = app->optVirtualOnly;
+        sess.opt_case     = app->optMatchCase;
+        sess.opt_path     = app->optMatchPath;
+        sess.opt_regex    = app->optRegex;
+        updater_save_session_state(&sess);
+    }
+
+    /* 3. Launch 100% native self-helper (SuperFind_Updater_<pid>.exe --apply-update-job) & wait for active mutex */
     wchar_t err[256] = {0};
-    if (updater_launch_staged(&app->stagedUpdate, restart_after, restart_in_tray, err, SW_ARRAY_LEN(err))) {
+    if (updater_launch_staged_helper(&app->stagedUpdate, restart_after, restart_in_tray,
+                                     show_progress, NULL, err, SW_ARRAY_LEN(err))) {
         app->silentPatchLaunched = true;
+        /* 4. Release single-instance mutex NOW (helper already holds SF_UPDATER_MUTEX_NAME!) */
+        if (app->hSingleInstanceMutex) {
+            CloseHandle(app->hSingleInstanceMutex);
+            app->hSingleInstanceMutex = NULL;
+        }
         return true;
     }
-    /* Clear invalid staged entry so next cycle can re-download cleanly */
+
+    /* Launch failed -> clear invalid staged entry */
     ZeroMemory(&app->stagedUpdate, sizeof(app->stagedUpdate));
+    updater_clear_pending();
     return false;
 }
 
 static void hide_to_tray_or_apply_update(AppState *app) {
     ShowWindow(app->hwndMain, SW_HIDE);
-    if (app->stagedUpdate.ready && !app->silentPatchLaunched) {
-        if (apply_staged_update_silently(app, true, true)) {
+    if (!app->silentPatchLaunched && load_staged_from_disk_if_needed(app)) {
+        if (apply_staged_update_via_helper(app, true, true, false)) {
             DestroyWindow(app->hwndMain);
         }
     }
@@ -1193,8 +1438,9 @@ static DWORD WINAPI update_apply_thread_proc(LPVOID param) {
 
     UpdateApplyResult *ar = (UpdateApplyResult *)calloc(1, sizeof(UpdateApplyResult));
     if (ar) {
-        ar->ok = updater_download_and_apply(
-            &job->info, job->restart_in_tray,
+        ar->restart_in_tray = job->restart_in_tray;
+        ar->ok = updater_download_and_stage(
+            &job->info, &ar->staged,
             on_update_dl_progress, app,
             ar->error_msg, SW_ARRAY_LEN(ar->error_msg)
         );
@@ -2476,7 +2722,7 @@ static HMENU build_main_menubar(void) {
     }
     append_zoom_menu_sep(mFile);
     append_zoom_menu_item(mFile, IDM_HIDE_TO_TRAY,  L"시스템 트레이로 숨기기(&H)\tEsc");
-    append_zoom_menu_item(mFile, IDM_TRAY_EXIT,     L"완전히 종료(&X)");
+    append_zoom_menu_item(mFile, IDM_TRAY_EXIT,     L"완전히 종료(&X)\tCtrl+Q");
 
     HMENU mEdit = CreatePopupMenu();
     append_zoom_menu_item(mEdit, IDM_COPY_FULLPATH, L"전체 경로 복사(&P)\tCtrl+Shift+C");
@@ -2512,6 +2758,9 @@ static HMENU build_main_menubar(void) {
 
     HMENU mHelp = CreatePopupMenu();
     append_zoom_menu_item(mHelp, IDM_HELP_SYNTAX,   L"검색 문법 및 단축키 안내(&H)\tF1");
+    if (g_app.stagedUpdate.ready) {
+        append_zoom_menu_item(mHelp, IDM_APPLY_UPDATE_NOW, L"업데이트 적용 및 재실행(&R)");
+    }
     append_zoom_menu_item(mHelp, IDM_CHECK_UPDATE,  L"업데이트 확인(&U)...");
     append_zoom_menu_sep(mHelp);
     append_zoom_menu_item(mHelp, IDM_HELP_ABOUT,    L"SuperFind 정보(&A)");
@@ -2628,9 +2877,37 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             );
             SendMessageW(app->hwndStatus, WM_SETFONT, (WPARAM)app->fontSmall, TRUE);
 
+            /* Restore saved search session if relaunched after update (--relaunch-focus) */
+            if (app->relaunchFocus) {
+                UpdateSessionState sess;
+                if (updater_consume_session_state(&sess) && sess.valid) {
+                    if (sess.selected_cat < IDC_CAT_COUNT) app->selectedCat = sess.selected_cat;
+                    app->optVirtualOnly = sess.opt_virtual;
+                    app->optMatchCase   = sess.opt_case;
+                    app->optMatchPath   = sess.opt_path;
+                    app->optRegex       = sess.opt_regex;
+                    if (sess.query[0] && !app->startupQueryArg[0]) {
+                        SetWindowTextW(app->hwndEdit, sess.query);
+                    }
+                }
+            }
+            if (app->startupQueryArg[0]) {
+                SetWindowTextW(app->hwndEdit, app->startupQueryArg);
+            }
+
+            /* Load any verified pending_update.json staged on disk so [Apply & Restart] / Exit picks it up */
+            if (load_staged_from_disk_if_needed(app)) {
+                if (app->hMenuBar) {
+                    DestroyMenu(app->hMenuBar);
+                    app->hMenuBar = build_main_menubar();
+                }
+            }
+
             sync_menu_checkmarks(app);
             update_status_bar(app);
             PostMessageW(hwnd, WM_APP_INIT_TRAY, 0, 0);
+            /* Delayed 2-second cleanup of temp updater helpers & portable .old backups */
+            SetTimer(hwnd, TIMER_ID_UPDATER_CLEANUP, 2000, NULL);
             if (app->settings.auto_check_updates) {
                 SetTimer(hwnd, TIMER_ID_AUTO_UPDATE, 3000, NULL);
                 SetTimer(hwnd, TIMER_ID_PERIODIC_UPDATE, 6u * 3600u * 1000u, NULL);
@@ -2645,6 +2922,20 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             return 0;
 
+        case WM_APP_IPC_ACTIVATE: {
+            wchar_t *raw_args = (wchar_t *)lParam;
+            if (!app->updatingShutdown) {
+                wchar_t q[512] = {0};
+                parse_cli_flags_and_query(raw_args, NULL, NULL, NULL, q, SW_ARRAY_LEN(q));
+                if (q[0] && app->hwndEdit) {
+                    SetWindowTextW(app->hwndEdit, q);
+                }
+                show_and_focus_window(app);
+            }
+            free(raw_args);
+            return 0;
+        }
+
         case WM_APP_UPDATE_STAGED: {
             StagedUpdate *st = (StagedUpdate *)lParam;
             InterlockedExchange(&app->updateBusy, 0);
@@ -2652,19 +2943,26 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             app->stagedUpdate = *st;
             free(st);
 
+            if (app->hMenuBar) {
+                DestroyMenu(app->hMenuBar);
+                app->hMenuBar = build_main_menubar();
+                sync_menu_checkmarks(app);
+            }
+
             /* If window is currently hidden in tray (not actively in use), apply silently right away! */
             if (!IsWindowVisible(hwnd) && !app->settingsOpen) {
-                if (apply_staged_update_silently(app, true, true)) {
+                if (apply_staged_update_via_helper(app, true, true, false)) {
                     DestroyWindow(hwnd);
                 }
                 return 0;
             }
 
-            /* Window is open: do NOT interrupt typing; quietly show status hint and apply when closed/hidden */
+            /* Window is open: do NOT interrupt typing; quietly show status hint and enable [Apply & Restart] */
             if (InterlockedCompareExchange(&app->isIndexing, 0, 0) == 0) {
-                wchar_t hint[160];
+                wchar_t hint[180];
                 _snwprintf(hint, SW_ARRAY_LEN(hint),
-                           L"새 버전 v%s 자동 업데이트 준비됨 (창을 닫으면 자동 적용)", app->stagedUpdate.version);
+                           L"새 버전 v%s 준비됨 — 종료(Ctrl+Q) 또는 도움말→업데이트 적용 및 재실행",
+                           app->stagedUpdate.version);
                 set_indexing_status(app, hint);
                 update_status_bar(app);
             }
@@ -2719,10 +3017,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 HWND owner = IsWindowVisible(hwnd) ? hwnd : NULL;
                 int ans = MessageBoxW(owner, prompt, L"SuperFind 업데이트 안내", mb_flags);
                 if (ans == IDYES) {
-                    /* If already staged & verified for this version, apply instantaneously! */
+                    /* If already staged & verified for this version, apply instantaneously via native helper! */
                     if (app->stagedUpdate.ready && _wcsicmp(app->stagedUpdate.version, info->latest_version) == 0) {
                         bool in_tray = !IsWindowVisible(hwnd);
-                        if (apply_staged_update_silently(app, true, in_tray)) {
+                        if (apply_staged_update_via_helper(app, true, in_tray, true)) {
                             free(info);
                             DestroyWindow(hwnd);
                             return 0;
@@ -2765,18 +3063,26 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_APP_UPDATE_APPLY_DONE: {
             UpdateApplyResult *ar = (UpdateApplyResult *)lParam;
             if (ar) {
-                if (ar->ok) {
+                if (ar->ok && ar->staged.ready) {
+                    app->stagedUpdate = ar->staged;
+                    bool in_tray = ar->restart_in_tray;
                     free(ar);
-                    DestroyWindow(hwnd);
-                    return 0;
+                    if (apply_staged_update_via_helper(app, true, in_tray, true)) {
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    MessageBoxW(IsWindowVisible(hwnd) ? hwnd : NULL,
+                                L"업데이트 헬퍼를 시작하지 못했습니다.",
+                                L"SuperFind 업데이트 오류", MB_ICONERROR | MB_TOPMOST);
+                } else {
+                    wchar_t umsg[384];
+                    _snwprintf(umsg, SW_ARRAY_LEN(umsg),
+                               L"자동 업데이트를 완료할 수 없습니다.\n\n사유: %s",
+                               ar->error_msg[0] ? ar->error_msg : L"알 수 없는 오류");
+                    MessageBoxW(IsWindowVisible(hwnd) ? hwnd : NULL, umsg,
+                                L"SuperFind 업데이트 오류", MB_ICONERROR | MB_TOPMOST);
+                    free(ar);
                 }
-                wchar_t umsg[384];
-                _snwprintf(umsg, SW_ARRAY_LEN(umsg),
-                           L"자동 업데이트를 완료할 수 없습니다.\n\n사유: %s",
-                           ar->error_msg[0] ? ar->error_msg : L"알 수 없는 오류");
-                MessageBoxW(IsWindowVisible(hwnd) ? hwnd : NULL, umsg,
-                            L"SuperFind 업데이트 오류", MB_ICONERROR | MB_TOPMOST);
-                free(ar);
             }
             if (InterlockedCompareExchange(&app->isIndexing, 0, 0) == 0) {
                 set_indexing_status(app, L"");
@@ -3097,6 +3403,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     action_open_settings(app);
                     break;
                 case IDM_HELP_SYNTAX:    action_show_help(app); break;
+                case IDM_APPLY_UPDATE_NOW:
+                    if (apply_staged_update_via_helper(app, true, false, true)) {
+                        DestroyWindow(hwnd);
+                    }
+                    break;
                 case IDM_CHECK_UPDATE:   start_update_check(app, true); break;
                 case IDM_HELP_ABOUT:     action_show_about(app); break;
                 case IDM_TRAY_SHOW:      show_and_focus_window(app); break;
@@ -3114,6 +3425,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (wParam == TIMER_ID_WATCH_SYNC) {
                 KillTimer(hwnd, TIMER_ID_WATCH_SYNC);
                 trigger_search(app);
+                return 0;
+            }
+            if (wParam == TIMER_ID_UPDATER_CLEANUP) {
+                KillTimer(hwnd, TIMER_ID_UPDATER_CLEANUP);
+                HANDLE hc = CreateThread(NULL, 0, updater_delayed_cleanup_thread, NULL, 0, NULL);
+                if (hc) CloseHandle(hc);
                 return 0;
             }
             if (wParam == TIMER_ID_AUTO_UPDATE) {
@@ -3343,9 +3660,14 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 AppendMenuW(tm, MF_STRING, IDM_TRAY_SHOW,     show_lbl);
                 AppendMenuW(tm, MF_STRING, IDM_TRAY_SETTINGS, L"환경설정... (Ctrl+,)");
                 AppendMenuW(tm, MF_STRING, IDM_TRAY_REINDEX,  L"백그라운드 전체 재색인");
+                if (app->stagedUpdate.ready) {
+                    wchar_t upd_lbl[96];
+                    _snwprintf(upd_lbl, SW_ARRAY_LEN(upd_lbl), L"업데이트 적용 및 재실행 (v%s)", app->stagedUpdate.version);
+                    AppendMenuW(tm, MF_STRING, IDM_APPLY_UPDATE_NOW, upd_lbl);
+                }
                 AppendMenuW(tm, MF_STRING, IDM_CHECK_UPDATE,  L"업데이트 확인...");
                 AppendMenuW(tm, MF_SEPARATOR, 0, NULL);
-                AppendMenuW(tm, MF_STRING, IDM_TRAY_EXIT,     L"종료");
+                AppendMenuW(tm, MF_STRING, IDM_TRAY_EXIT,     L"종료 (Ctrl+Q)");
                 SetMenuDefaultItem(tm, IDM_TRAY_SHOW, FALSE);
                 TrackPopupMenu(tm, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
                 DestroyMenu(tm);
@@ -3365,10 +3687,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
 
         case WM_DESTROY: {
-            /* If user explicitly exits while a verified patch is staged, silently apply on exit (no relaunch) */
-            if (app->stagedUpdate.ready && !app->silentPatchLaunched) {
-                apply_staged_update_silently(app, false, true);
+            /* If user explicitly exits (Ctrl+Q / Close / Exit) while a verified update is staged,
+             * immediately stop IPC and launch topmost native progress helper (no relaunch unless re-clicked!) */
+            if (!app->silentPatchLaunched && load_staged_from_disk_if_needed(app)) {
+                apply_staged_update_via_helper(app, false, true, true);
             }
+            ipc_stop_server(app);
             if (app->hotkeyRegistered) UnregisterHotKey(hwnd, HOTKEY_ID_GLOBAL);
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
@@ -3429,18 +3753,50 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
  * Application Entry Point
  * ========================================================================= */
 
-int ui_run_app(HINSTANCE hInstance, int nCmdShow, bool start_in_tray, bool force_show) {
-    HANDLE hMutex = CreateMutexW(NULL, FALSE, L"Local\\SuperFind_SingleInstance_Mutex_2026");
+int ui_run_app(HINSTANCE hInstance, int nCmdShow, const wchar_t *raw_cmdline) {
+    bool start_in_tray  = false;
+    bool force_show     = false;
+    bool relaunch_focus = false;
+    wchar_t cli_query[512] = {0};
+    parse_cli_flags_and_query(raw_cmdline, &start_in_tray, &force_show, &relaunch_focus,
+                              cli_query, SW_ARRAY_LEN(cli_query));
+
+    HANDLE hMutex = CreateMutexW(NULL, FALSE, SF_SINGLE_INST_MUTEX);
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND existing = FindWindowW(L"SuperFindMainWndClass", NULL);
-        if (existing) {
-            ShowWindow(existing, SW_RESTORE);
-            ShowWindow(existing, SW_SHOW);
-            SetForegroundWindow(existing);
-            PostMessageW(existing, WM_COMMAND, MAKEWPARAM(IDM_TRAY_SHOW, 0), 0);
+        if (!ipc_send_to_existing_instance(raw_cmdline)) {
+            /* Existing instance may have just stopped IPC for update shutdown — check active updater mutex! */
+            for (int retry = 0; retry < 20; retry++) {
+                if (updater_handle_active_update_reclick(raw_cmdline)) {
+                    CloseHandle(hMutex);
+                    return 0;
+                }
+                if (ipc_send_to_existing_instance(raw_cmdline)) {
+                    CloseHandle(hMutex);
+                    return 0;
+                }
+                Sleep(50);
+            }
+            /* Fallback activate window if still present */
+            HWND existing = FindWindowW(L"SuperFindMainWndClass", NULL);
+            if (existing) {
+                ShowWindow(existing, SW_RESTORE);
+                ShowWindow(existing, SW_SHOW);
+                SetForegroundWindow(existing);
+                PostMessageW(existing, WM_COMMAND, MAKEWPARAM(IDM_TRAY_SHOW, 0), 0);
+                CloseHandle(hMutex);
+                return 0;
+            }
+            /* Old instance fully exited without update -> retry mutex acquisition once cleanly */
+            CloseHandle(hMutex);
+            hMutex = CreateMutexW(NULL, FALSE, SF_SINGLE_INST_MUTEX);
+            if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+                CloseHandle(hMutex);
+                return 0;
+            }
+        } else {
+            CloseHandle(hMutex);
+            return 0;
         }
-        CloseHandle(hMutex);
-        return 0;
     }
 
     INITCOMMONCONTROLSEX icc;
@@ -3450,7 +3806,13 @@ int ui_run_app(HINSTANCE hInstance, int nCmdShow, bool start_in_tray, bool force
 
     ZeroMemory(&g_app, sizeof(g_app));
     g_app.hInst = hInstance;
+    g_app.hSingleInstanceMutex = hMutex;
+    g_app.relaunchFocus = relaunch_focus;
+    if (cli_query[0]) {
+        wcsncpy(g_app.startupQueryArg, cli_query, SW_ARRAY_LEN(g_app.startupQueryArg) - 1);
+    }
     settings_load(&g_app.settings);
+    ipc_start_server(&g_app);
     InitializeSRWLock(&g_app.ptrLock);
     InitializeCriticalSectionAndSpinCount(&g_app.searchQueueLock, 2000);
     InitializeCriticalSectionAndSpinCount(&g_app.statusTextLock, 1000);
@@ -3483,7 +3845,8 @@ int ui_run_app(HINSTANCE hInstance, int nCmdShow, bool start_in_tray, bool force
     wc.lpszClassName = L"SuperFindMainWndClass";
 
     if (!RegisterClassExW(&wc)) {
-        if (hMutex) CloseHandle(hMutex);
+        ipc_stop_server(&g_app);
+        if (g_app.hSingleInstanceMutex) { CloseHandle(g_app.hSingleInstanceMutex); g_app.hSingleInstanceMutex = NULL; }
         if (g_app.comInitialized) CoUninitialize();
         return 1;
     }
@@ -3504,20 +3867,25 @@ int ui_run_app(HINSTANCE hInstance, int nCmdShow, bool start_in_tray, bool force
     );
 
     if (!hwnd) {
-        if (hMutex) CloseHandle(hMutex);
+        ipc_stop_server(&g_app);
+        if (g_app.hSingleInstanceMutex) { CloseHandle(g_app.hSingleInstanceMutex); g_app.hSingleInstanceMutex = NULL; }
         if (g_app.comInitialized) CoUninitialize();
         return 1;
     }
 
     if (force_show || (!start_in_tray && !g_app.settings.start_minimized)) {
-        ShowWindow(hwnd, nCmdShow);
+        ShowWindow(hwnd, (force_show || relaunch_focus) ? SW_SHOWNORMAL : nCmdShow);
         UpdateWindow(hwnd);
+        if (relaunch_focus) {
+            SetForegroundWindow(hwnd);
+        }
     }
 
-    /* Register Win32 Accelerator Table so Ctrl+, / Ctrl+F / Ctrl++ / Ctrl+- / Ctrl+0 / F5 / F1 work reliably even with Korean IME */
+    /* Register Win32 Accelerator Table so Ctrl+, / Ctrl+F / Ctrl+Q / Ctrl++ / Ctrl+- / Ctrl+0 / F5 / F1 work reliably */
     ACCEL accels[] = {
         { FVIRTKEY | FCONTROL,           VK_OEM_COMMA, IDM_OPEN_SETTINGS   },
         { FVIRTKEY | FCONTROL,           'F',          IDM_FOCUS_SEARCH    },
+        { FVIRTKEY | FCONTROL,           'Q',          IDM_TRAY_EXIT       },
         { FVIRTKEY | FCONTROL,           VK_OEM_PLUS,  IDM_VIEW_ZOOM_IN    },
         { FVIRTKEY | FCONTROL | FSHIFT,  VK_OEM_PLUS,  IDM_VIEW_ZOOM_IN    },
         { FVIRTKEY | FCONTROL,           VK_ADD,       IDM_VIEW_ZOOM_IN    },
@@ -3545,6 +3913,10 @@ int ui_run_app(HINSTANCE hInstance, int nCmdShow, bool start_in_tray, bool force
                 action_open_settings(&g_app);
                 continue;
             }
+            if (msg.wParam == 'Q' && ctrl && !shift && !alt) {
+                DestroyWindow(hwnd);
+                continue;
+            }
             if (ctrl && !alt) {
                 if (msg.wParam == VK_OEM_PLUS || msg.wParam == VK_ADD) {
                     apply_ui_zoom(&g_app, ui_zoom_pct() + 10, true, false);
@@ -3566,9 +3938,10 @@ int ui_run_app(HINSTANCE hInstance, int nCmdShow, bool start_in_tray, bool force
 
     if (hAccel) DestroyAcceleratorTable(hAccel);
 
+    ipc_stop_server(&g_app);
     DeleteCriticalSection(&g_app.searchQueueLock);
     DeleteCriticalSection(&g_app.statusTextLock);
-    if (hMutex) CloseHandle(hMutex);
+    if (g_app.hSingleInstanceMutex) { CloseHandle(g_app.hSingleInstanceMutex); g_app.hSingleInstanceMutex = NULL; }
     if (g_app.comInitialized) CoUninitialize();
     return (int)msg.wParam;
 }

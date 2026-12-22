@@ -52,6 +52,7 @@ typedef struct SetupUi {
     InstallOpts opts;
     bool        installed;
     bool        isUpgrade;
+    bool        lastLockError;
     wchar_t     prevVersion[32];
     wchar_t     installedExe[MAX_PATH];
 } SetupUi;
@@ -109,8 +110,48 @@ static bool register_uninstall_entry(const wchar_t *install_dir, uint32_t total_
     return true;
 }
 
+static bool write_file_atomic_with_retry(const wchar_t *dst_path, const uint8_t *data, size_t size, bool *out_lock_err) {
+    if (out_lock_err) *out_lock_err = false;
+
+    wchar_t tmp_path[MAX_PATH + 80];
+    _snwprintf(tmp_path, SW_ARRAY_LEN(tmp_path), L"%s.sf_tmp", dst_path);
+
+    FILE *fp = _wfopen(tmp_path, L"wb");
+    if (!fp) {
+        DWORD err = GetLastError();
+        if (out_lock_err && (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION || err == ERROR_ACCESS_DENIED)) {
+            *out_lock_err = true;
+        }
+        return false;
+    }
+    bool w_ok = (size == 0) || (fwrite(data, 1, size, fp) == size);
+    fflush(fp);
+    fclose(fp);
+    if (!w_ok) {
+        DeleteFileW(tmp_path);
+        return false;
+    }
+
+    for (int attempt = 0; attempt < 10; attempt++) {
+        if (MoveFileExW(tmp_path, dst_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION || err == ERROR_ACCESS_DENIED) {
+            if (out_lock_err) *out_lock_err = true;
+            Sleep(150);
+            continue;
+        }
+        break;
+    }
+
+    DeleteFileW(tmp_path);
+    return false;
+}
+
 static bool perform_install(const InstallOpts *opts, wchar_t *err_msg, size_t err_cap) {
     err_msg[0] = L'\0';
+    g_su.lastLockError = false;
 
     if (!opts->install_dir[0]) {
         wcsncpy(err_msg, L"설치 경로가 비어 있습니다.", err_cap - 1);
@@ -211,19 +252,13 @@ static bool perform_install(const InstallOpts *opts, wchar_t *err_msg, size_t er
         _snwprintf(st_msg, SW_ARRAY_LEN(st_msg), L"파일 복사 중: %s", fe->rel_path);
         ui_set_progress(55 + (int)((i + 1) * 25 / hdr->file_count), st_msg);
 
-        FILE *fp = _wfopen(dst_path, L"wb");
-        if (!fp) {
+        bool lock_err = false;
+        if (!write_file_atomic_with_retry(dst_path, fdata, fe->raw_size, &lock_err)) {
             free(raw_buf);
+            if (lock_err) g_su.lastLockError = true;
             _snwprintf(err_msg, err_cap,
                        L"파일을 쓸 수 없습니다:\n%s\n\n파일이 사용 중이거나 쓰기 권한이 없습니다.",
                        dst_path);
-            return false;
-        }
-        bool w_ok = (fe->raw_size == 0) || (fwrite(fdata, 1, fe->raw_size, fp) == fe->raw_size);
-        fclose(fp);
-        if (!w_ok) {
-            free(raw_buf);
-            _snwprintf(err_msg, err_cap, L"디스크 쓰기 실패: %s", dst_path);
             return false;
         }
     }
@@ -347,7 +382,8 @@ static void parse_cmdline(const wchar_t *cmd, InstallOpts *opts) {
 
     if (sw_wcs_has_flag(cmd, L"/S") || sw_wcs_has_flag(cmd, L"/SILENT")) opts->silent = true;
     if (sw_wcs_has_flag(cmd, L"/UPDATE")) {
-        /* Binary-only silent patch: preserve user's existing shortcuts, PATH & auto-start choices */
+        /* Binary-only patch: preserve user's existing shortcuts, PATH & auto-start choices */
+        g_su.isUpgrade          = true;
         opts->create_start_menu = false;
         opts->create_desktop    = false;
         opts->add_to_path       = false;
@@ -615,7 +651,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
             launch_installed_superfind(g_su.installedExe, g_su.opts.launch_in_tray);
         }
         CoUninitialize();
-        return ok ? 0 : 1;
+        return ok ? 0 : (g_su.lastLockError ? 2 : 1);
     }
 
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES };

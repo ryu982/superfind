@@ -80,15 +80,15 @@ bool updater_is_installed_copy(wchar_t *out_install_dir, size_t dir_cap) {
 }
 
 /* =========================================================================
- * Minimal Safe JSON Parser (Scoped to GitHub Releases API Response)
+ * Minimal Safe JSON Parser (Shared with updater_helper.c)
  * ========================================================================= */
 
-static const char *json_skip_ws(const char *p) {
+const char *updater_json_skip_ws(const char *p) {
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     return p;
 }
 
-static const char *json_parse_string_u8(const char *p, char *out, size_t out_cap) {
+const char *updater_json_parse_string_u8(const char *p, char *out, size_t out_cap) {
     if (*p != '"') return NULL;
     p++;
     size_t pos = 0;
@@ -106,7 +106,6 @@ static const char *json_parse_string_u8(const char *p, char *out, size_t out_cap
             } else if (ch == '"' || ch == '\\' || ch == '/') {
                 if (out && pos + 1 < out_cap) out[pos++] = ch;
             } else if (ch == 'u') {
-                /* Decode \uXXXX (BMP) to UTF-8 */
                 unsigned int code = 0;
                 int ok = 1;
                 for (int i = 0; i < 4; i++) {
@@ -141,11 +140,11 @@ static const char *json_parse_string_u8(const char *p, char *out, size_t out_cap
     return (*p == '"') ? (p + 1) : NULL;
 }
 
-static const char *json_skip_value(const char *p) {
-    p = json_skip_ws(p);
+const char *updater_json_skip_value(const char *p) {
+    p = updater_json_skip_ws(p);
     if (!*p) return p;
     if (*p == '"') {
-        const char *end = json_parse_string_u8(p, NULL, 0);
+        const char *end = updater_json_parse_string_u8(p, NULL, 0);
         return end ? end : p + strlen(p);
     }
     if (*p == '{' || *p == '[') {
@@ -154,7 +153,7 @@ static const char *json_skip_value(const char *p) {
         int depth = 0;
         while (*p) {
             if (*p == '"') {
-                const char *end = json_parse_string_u8(p, NULL, 0);
+                const char *end = updater_json_parse_string_u8(p, NULL, 0);
                 if (!end) return p + strlen(p);
                 p = end;
                 continue;
@@ -191,7 +190,7 @@ static bool extract_sha256_hex(const char *digest_u8, wchar_t *out_w, size_t out
 }
 
 static void parse_asset_object(const char *obj_start, UpdateReleaseInfo *info) {
-    const char *p = json_skip_ws(obj_start);
+    const char *p = updater_json_skip_ws(obj_start);
     if (*p != '{') return;
     p++;
 
@@ -201,29 +200,29 @@ static void parse_asset_object(const char *obj_start, UpdateReleaseInfo *info) {
     uint64_t size_val = 0;
 
     while (*p) {
-        p = json_skip_ws(p);
+        p = updater_json_skip_ws(p);
         if (*p == '}') break;
         if (*p == ',') { p++; continue; }
         if (*p != '"') break;
 
         char key[64] = {0};
-        p = json_parse_string_u8(p, key, sizeof(key));
+        p = updater_json_parse_string_u8(p, key, sizeof(key));
         if (!p) break;
-        p = json_skip_ws(p);
+        p = updater_json_skip_ws(p);
         if (*p != ':') break;
-        p = json_skip_ws(p + 1);
+        p = updater_json_skip_ws(p + 1);
 
         if (strcmp(key, "name") == 0 && *p == '"') {
-            p = json_parse_string_u8(p, name_u8, sizeof(name_u8));
+            p = updater_json_parse_string_u8(p, name_u8, sizeof(name_u8));
         } else if (strcmp(key, "browser_download_url") == 0 && *p == '"') {
-            p = json_parse_string_u8(p, url_u8, sizeof(url_u8));
+            p = updater_json_parse_string_u8(p, url_u8, sizeof(url_u8));
         } else if (strcmp(key, "digest") == 0 && *p == '"') {
-            p = json_parse_string_u8(p, dig_u8, sizeof(dig_u8));
+            p = updater_json_parse_string_u8(p, dig_u8, sizeof(dig_u8));
         } else if (strcmp(key, "size") == 0 && (*p >= '0' && *p <= '9')) {
             size_val = _strtoui64(p, NULL, 10);
-            p = json_skip_value(p);
+            p = updater_json_skip_value(p);
         } else {
-            p = json_skip_value(p);
+            p = updater_json_skip_value(p);
         }
         if (!p) break;
     }
@@ -247,7 +246,7 @@ static void parse_asset_object(const char *obj_start, UpdateReleaseInfo *info) {
 }
 
 static bool parse_github_release_json(const char *json, UpdateReleaseInfo *info) {
-    const char *p = json_skip_ws(json);
+    const char *p = updater_json_skip_ws(json);
     if (*p != '{') return false;
     p++;
 
@@ -258,43 +257,43 @@ static bool parse_github_release_json(const char *json, UpdateReleaseInfo *info)
     char body_u8[2048] = {0};
 
     while (*p) {
-        p = json_skip_ws(p);
+        p = updater_json_skip_ws(p);
         if (*p == '}') break;
         if (*p == ',') { p++; continue; }
         if (*p != '"') break;
 
         char key[64] = {0};
-        p = json_parse_string_u8(p, key, sizeof(key));
+        p = updater_json_parse_string_u8(p, key, sizeof(key));
         if (!p) break;
-        p = json_skip_ws(p);
+        p = updater_json_skip_ws(p);
         if (*p != ':') break;
-        p = json_skip_ws(p + 1);
+        p = updater_json_skip_ws(p + 1);
 
         if (strcmp(key, "tag_name") == 0 && *p == '"') {
-            p = json_parse_string_u8(p, tag_u8, sizeof(tag_u8));
+            p = updater_json_parse_string_u8(p, tag_u8, sizeof(tag_u8));
         } else if (strcmp(key, "html_url") == 0 && *p == '"') {
-            p = json_parse_string_u8(p, html_u8, sizeof(html_u8));
+            p = updater_json_parse_string_u8(p, html_u8, sizeof(html_u8));
         } else if (strcmp(key, "body") == 0 && *p == '"') {
-            p = json_parse_string_u8(p, body_u8, sizeof(body_u8));
+            p = updater_json_parse_string_u8(p, body_u8, sizeof(body_u8));
         } else if (strcmp(key, "draft") == 0) {
             is_draft = (strncmp(p, "true", 4) == 0);
-            p = json_skip_value(p);
+            p = updater_json_skip_value(p);
         } else if (strcmp(key, "prerelease") == 0) {
             is_pre = (strncmp(p, "true", 4) == 0);
-            p = json_skip_value(p);
+            p = updater_json_skip_value(p);
         } else if (strcmp(key, "assets") == 0 && *p == '[') {
             p++;
             while (*p) {
-                p = json_skip_ws(p);
+                p = updater_json_skip_ws(p);
                 if (*p == ']') { p++; break; }
                 if (*p == ',') { p++; continue; }
                 if (*p == '{') {
                     parse_asset_object(p, info);
                 }
-                p = json_skip_value(p);
+                p = updater_json_skip_value(p);
             }
         } else {
-            p = json_skip_value(p);
+            p = updater_json_skip_value(p);
         }
         if (!p) break;
     }
@@ -435,7 +434,6 @@ bool updater_check_latest(UpdateReleaseInfo *out_info, const wchar_t *current_ve
     if (!ok) return false;
 
     if (updater_compare_versions(out_info->latest_version, out_info->current_version) > 0) {
-        /* Require matching downloadable asset */
         bool has_asset = out_info->is_installed_mode
                              ? (out_info->installer_url[0] != L'\0')
                              : (out_info->portable_url[0] != L'\0' || out_info->installer_url[0] != L'\0');
@@ -447,11 +445,11 @@ bool updater_check_latest(UpdateReleaseInfo *out_info, const wchar_t *current_ve
 }
 
 /* =========================================================================
- * Windows CNG SHA-256 Verification (Zero External Libraries!)
+ * Windows CNG SHA-256 & PE Header Verification
  * ========================================================================= */
 
 static bool verify_file_sha256(const wchar_t *file_path, const wchar_t *expected_hex) {
-    if (!expected_hex || wcslen(expected_hex) != 64) return true; /* No digest published -> skip */
+    if (!expected_hex || wcslen(expected_hex) != 64) return true;
 
     BCRYPT_ALG_HANDLE hAlg = NULL;
     BCRYPT_HASH_HANDLE hHash = NULL;
@@ -497,22 +495,24 @@ cleanup:
     return match;
 }
 
-static bool verify_pe_header(const wchar_t *file_path) {
+static bool verify_pe_header_and_size(const wchar_t *file_path, uint64_t *out_size) {
+    if (out_size) *out_size = 0;
     FILE *fp = _wfopen(file_path, L"rb");
     if (!fp) return false;
     BYTE hdr[2] = {0};
     bool ok = (fread(hdr, 1, 2, fp) == 2 && hdr[0] == 'M' && hdr[1] == 'Z');
     if (ok) {
-        fseek(fp, 0, SEEK_END);
-        long sz = ftell(fp);
+        _fseeki64(fp, 0, SEEK_END);
+        __int64 sz = _ftelli64(fp);
         if (sz < 100 * 1024) ok = false;
+        else if (out_size) *out_size = (uint64_t)sz;
     }
     fclose(fp);
     return ok;
 }
 
 /* =========================================================================
- * HTTPS Asset Download + Seamless Upgrade Execution
+ * HTTPS Asset Download
  * ========================================================================= */
 
 static bool download_https_file(
@@ -631,7 +631,7 @@ static bool download_https_file(
 }
 
 /* =========================================================================
- * Anti-Loop Retry Stamp & Temp File Cleanup
+ * Anti-Loop Retry Stamp
  * ========================================================================= */
 
 static uint64_t get_unix_seconds_now(void) {
@@ -650,7 +650,7 @@ static void get_update_stamp_path(wchar_t *out, size_t cap) {
     _snwprintf(out, cap, L"%s\\.update_stamp", dir);
 }
 
-static void record_update_attempt(const wchar_t *target_version) {
+void updater_record_attempt(const wchar_t *target_version) {
     if (!target_version || !target_version[0]) return;
     wchar_t stamp_path[MAX_PATH];
     get_update_stamp_path(stamp_path, SW_ARRAY_LEN(stamp_path));
@@ -660,6 +660,12 @@ static void record_update_attempt(const wchar_t *target_version) {
     sw_utf16_to_utf8(target_version, -1, ver_u8, sizeof(ver_u8));
     fprintf(fp, "%s %llu\n", ver_u8, (unsigned long long)get_unix_seconds_now());
     fclose(fp);
+}
+
+void updater_clear_attempt_stamp(void) {
+    wchar_t stamp_path[MAX_PATH];
+    get_update_stamp_path(stamp_path, SW_ARRAY_LEN(stamp_path));
+    DeleteFileW(stamp_path);
 }
 
 bool updater_should_skip_silent_retry(const wchar_t *target_version) {
@@ -679,32 +685,11 @@ bool updater_should_skip_silent_retry(const wchar_t *target_version) {
     if (_wcsicmp(stamped_w, target_version) != 0) return false;
 
     uint64_t now = get_unix_seconds_now();
-    return (now >= ts && (now - ts) < 1800ULL); /* 30-minute anti-loop cooldown */
-}
-
-void updater_cleanup_temp_files(void) {
-    wchar_t temp_dir[MAX_PATH] = {0};
-    if (!GetTempPathW(SW_ARRAY_LEN(temp_dir), temp_dir)) return;
-
-    wchar_t pat[MAX_PATH + 48];
-    _snwprintf(pat, SW_ARRAY_LEN(pat), L"%sSuperFind-Update-*.exe", temp_dir);
-
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pat, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                wchar_t full[MAX_PATH + 64];
-                _snwprintf(full, SW_ARRAY_LEN(full), L"%s%s", temp_dir, fd.cFileName);
-                DeleteFileW(full); /* Silently ignores if currently running */
-            }
-        } while (FindNextFileW(h, &fd));
-        FindClose(h);
-    }
+    return (now >= ts && (now - ts) < 1800ULL);
 }
 
 /* =========================================================================
- * Phase 1: Silent Background Download + Verification (Staged)
+ * Phase 1: Silent Background Download + Verification + pending_update.json
  * ========================================================================= */
 
 bool updater_download_and_stage(
@@ -722,7 +707,9 @@ bool updater_download_and_stage(
     wchar_t install_dir[MAX_PATH] = {0};
     bool installed = updater_is_installed_copy(install_dir, SW_ARRAY_LEN(install_dir));
 
-    /* Prefer Setup installer when installed; portable SuperFind.exe when running standalone */
+    wchar_t cur_exe[MAX_PATH] = {0};
+    GetModuleFileNameW(NULL, cur_exe, MAX_PATH);
+
     bool use_installer = (installed && info->installer_url[0] != L'\0') || (info->portable_url[0] == L'\0');
     const wchar_t *dl_url    = use_installer ? info->installer_url    : info->portable_url;
     const wchar_t *dl_sha256 = use_installer ? info->installer_sha256 : info->portable_sha256;
@@ -739,17 +726,22 @@ bool updater_download_and_stage(
         GetTempPathW(SW_ARRAY_LEN(temp_dir), temp_dir);
         _snwprintf(dst_path, SW_ARRAY_LEN(dst_path), L"%sSuperFind-Update-%s.exe", temp_dir, info->latest_version);
     } else {
-        wchar_t cur_exe[MAX_PATH] = {0};
-        GetModuleFileNameW(NULL, cur_exe, MAX_PATH);
         _snwprintf(dst_path, SW_ARRAY_LEN(dst_path), L"%s.new", cur_exe);
     }
 
     if (!download_https_file(dl_url, dst_path, dl_size, progress_cb, userdata, err_msg, err_cap)) {
         return false;
     }
-    if (!verify_pe_header(dst_path)) {
+
+    uint64_t actual_size = 0;
+    if (!verify_pe_header_and_size(dst_path, &actual_size)) {
         DeleteFileW(dst_path);
         wcsncpy(err_msg, L"다운로드된 업데이트 파일 형식이 올바르지 않습니다.", err_cap - 1);
+        return false;
+    }
+    if (dl_size > 0 && actual_size != dl_size) {
+        DeleteFileW(dst_path);
+        wcsncpy(err_msg, L"다운로드된 업데이트 파일 크기가 일치하지 않습니다.", err_cap - 1);
         return false;
     }
     if (!verify_file_sha256(dst_path, dl_sha256)) {
@@ -760,128 +752,19 @@ bool updater_download_and_stage(
 
     out_staged->ready         = true;
     out_staged->use_installer = use_installer;
+    out_staged->expected_size = actual_size;
     wcsncpy(out_staged->version,     info->latest_version, SW_ARRAY_LEN(out_staged->version) - 1);
     wcsncpy(out_staged->file_path,   dst_path,             SW_ARRAY_LEN(out_staged->file_path) - 1);
     wcsncpy(out_staged->install_dir, install_dir,          SW_ARRAY_LEN(out_staged->install_dir) - 1);
+    wcsncpy(out_staged->target_exe,  cur_exe,              SW_ARRAY_LEN(out_staged->target_exe) - 1);
+    if (dl_sha256 && dl_sha256[0]) {
+        wcsncpy(out_staged->sha256, dl_sha256, SW_ARRAY_LEN(out_staged->sha256) - 1);
+    }
+
+    /* Persist pending_update.json so startup/exit submarine patching is resilient across sessions */
+    updater_save_pending(out_staged);
+    updater_log_w(L"Staged update v%s (installer=%d, bytes=%llu, path=%s)",
+                  out_staged->version, out_staged->use_installer ? 1 : 0,
+                  (unsigned long long)out_staged->expected_size, out_staged->file_path);
     return true;
-}
-
-/* =========================================================================
- * Phase 2: Silent In-Place Apply (/S /UPDATE or Self-Deleting Swap Script)
- * ========================================================================= */
-
-bool updater_launch_staged(
-    const StagedUpdate *staged,
-    bool                restart_after,
-    bool                restart_in_tray,
-    wchar_t            *err_msg,
-    size_t              err_cap
-) {
-    if (!staged || !staged->ready || !staged->file_path[0]) {
-        if (err_msg && err_cap > 0) wcsncpy(err_msg, L"적용할 업데이트 파일이 준비되지 않았습니다.", err_cap - 1);
-        return false;
-    }
-    if (err_msg && err_cap > 0) err_msg[0] = L'\0';
-
-    if (GetFileAttributesW(staged->file_path) == INVALID_FILE_ATTRIBUTES) {
-        if (err_msg && err_cap > 0) wcsncpy(err_msg, L"임시 업데이트 파일이 존재하지 않습니다.", err_cap - 1);
-        return false;
-    }
-
-    record_update_attempt(staged->version);
-
-    if (staged->use_installer) {
-        wchar_t temp_dir[MAX_PATH] = {0};
-        GetTempPathW(SW_ARRAY_LEN(temp_dir), temp_dir);
-
-        const wchar_t *launch_flag = !restart_after ? L" /NOSTART" : (restart_in_tray ? L" /TRAY" : L"");
-        wchar_t cmd[MAX_PATH * 2 + 160];
-        if (staged->install_dir[0]) {
-            _snwprintf(cmd, SW_ARRAY_LEN(cmd), L"\"%s\" /S /UPDATE /D=\"%s\"%s",
-                       staged->file_path, staged->install_dir, launch_flag);
-        } else {
-            _snwprintf(cmd, SW_ARRAY_LEN(cmd), L"\"%s\" /S /UPDATE%s",
-                       staged->file_path, launch_flag);
-        }
-
-        STARTUPINFOW si;
-        PROCESS_INFORMATION pi;
-        ZeroMemory(&si, sizeof(si));
-        ZeroMemory(&pi, sizeof(pi));
-        si.cb = sizeof(si);
-        if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, temp_dir, &si, &pi)) {
-            if (err_msg && err_cap > 0) wcsncpy(err_msg, L"업데이트 설치 프로그램을 실행할 수 없습니다.", err_cap - 1);
-            return false;
-        }
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return true;
-    } else {
-        wchar_t cur_exe[MAX_PATH] = {0};
-        GetModuleFileNameW(NULL, cur_exe, MAX_PATH);
-
-        wchar_t temp_dir[MAX_PATH] = {0};
-        GetTempPathW(SW_ARRAY_LEN(temp_dir), temp_dir);
-        wchar_t bat_path[MAX_PATH + 48];
-        _snwprintf(bat_path, SW_ARRAY_LEN(bat_path), L"%sSuperFind-SelfUpdate.cmd", temp_dir);
-
-        char new_u8[1024], cur_u8[1024];
-        sw_utf16_to_utf8(staged->file_path, -1, new_u8, sizeof(new_u8));
-        sw_utf16_to_utf8(cur_exe,           -1, cur_u8, sizeof(cur_u8));
-
-        FILE *bfp = _wfopen(bat_path, L"wb");
-        if (!bfp) {
-            if (err_msg && err_cap > 0) wcsncpy(err_msg, L"임시 업데이트 스크립트를 생성할 수 없습니다.", err_cap - 1);
-            return false;
-        }
-        fprintf(bfp,
-                "@echo off\r\n"
-                "chcp 65001 >nul\r\n"
-                "for /l %%%%i in (1,1,40) do (\r\n"
-                "  move /y \"%s\" \"%s\" >nul 2>nul && goto done\r\n"
-                "  ping -n 2 127.0.0.1 >nul\r\n"
-                ")\r\n"
-                ":done\r\n",
-                new_u8, cur_u8);
-        if (restart_after) {
-            fprintf(bfp, "start \"\" \"%s\" %s\r\n", cur_u8, restart_in_tray ? "--tray" : "--show");
-        }
-        fprintf(bfp, "(goto) 2>nul & del /f /q \"%%~f0\"\r\n");
-        fclose(bfp);
-
-        wchar_t cmd[MAX_PATH + 96];
-        _snwprintf(cmd, SW_ARRAY_LEN(cmd), L"cmd.exe /c \"%s\"", bat_path);
-
-        STARTUPINFOW si;
-        PROCESS_INFORMATION pi;
-        ZeroMemory(&si, sizeof(si));
-        ZeroMemory(&pi, sizeof(pi));
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-
-        if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, temp_dir, &si, &pi)) {
-            DeleteFileW(bat_path);
-            if (err_msg && err_cap > 0) wcsncpy(err_msg, L"포터블 자동 교체 프로세스를 실행할 수 없습니다.", err_cap - 1);
-            return false;
-        }
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return true;
-    }
-}
-
-bool updater_download_and_apply(
-    const UpdateReleaseInfo *info,
-    bool                     restart_in_tray,
-    UpdateProgressFn         progress_cb,
-    void                    *userdata,
-    wchar_t                 *err_msg,
-    size_t                   err_cap
-) {
-    StagedUpdate staged;
-    if (!updater_download_and_stage(info, &staged, progress_cb, userdata, err_msg, err_cap)) {
-        return false;
-    }
-    return updater_launch_staged(&staged, true, restart_in_tray, err_msg, err_cap);
 }

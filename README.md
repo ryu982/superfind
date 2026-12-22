@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.3.0/SuperFind-Setup-1.3.0-x64.exe"><strong>↓ Windows x64 설치 파일</strong></a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.3.0/SuperFind.exe">무설치 실행 파일</a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.3.0/sf.exe">명령줄 도구</a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/tag/v1.3.0">v1.3.0 릴리스 노트</a>
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.4.0/SuperFind-Setup-1.4.0-x64.exe"><strong>↓ Windows x64 설치 파일</strong></a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.4.0/SuperFind.exe">무설치 실행 파일</a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.4.0/sf.exe">명령줄 도구</a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/tag/v1.4.0">v1.4.0 릴리스 노트</a>
 </p>
 
 ---
@@ -73,6 +73,7 @@
 | <kbd>Esc</kbd> | 검색어 지우기, 한 번 더 누르면 트레이로 숨기기 |
 | <kbd>Ctrl</kbd> + <kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | 화면·메뉴·리본·아이콘 확대 / 축소 / 기본 크기 (70%~200%, <kbd>Ctrl</kbd>+휠 지원) |
 | <kbd>Ctrl</kbd> + <kbd>,</kbd> | 환경설정 열기 |
+| <kbd>Ctrl</kbd> + <kbd>Q</kbd> | 완전히 종료 (대기 중인 업데이트가 있으면 진행률 창 표시 후 적용) |
 | <kbd>F1</kbd> / <kbd>F5</kbd> | 검색 도움말 열기 / 전체 색인 다시 만들기 |
 
 ## 사용 팁
@@ -87,11 +88,11 @@
 <details>
 <summary>자동 업데이트와 실행 설정을 변경하려면</summary>
 
-SuperFind는 실행할 때와 이후 6시간마다 GitHub에서 새 릴리스를 확인합니다. 새 버전은 SHA-256 검증 후 별도 안내 없이 자동으로 설치됩니다. 검색창이 열려 있으면 창을 닫을 때 적용됩니다.
+SuperFind는 실행할 때와 이후 6시간마다 GitHub에서 새 릴리스를 확인하고, SHA-256 검증을 거쳐 백그라운드에 준비합니다. PowerShell·배치 스크립트 없이 100% 네이티브 Win32 자가 업데이터 헬퍼로 안전하게 교체하며, 종료(`Ctrl + Q`) 또는 **도움말 → 업데이트 적용 및 재실행** 시 최상단 진행률 창과 실제 PE 버전(`version.dll`) 검증을 거쳐 완료합니다. 설치 중 아이콘을 다시 클릭해도 충돌 없이 완료 즉시 새 버전이 실행됩니다.
 
 **환경설정**에서 자동 업데이트 확인을 끄거나 호출 단축키, 시작 방식, 색인에서 제외할 폴더를 바꿀 수 있습니다. 직접 업데이트하려면 **도움말 → 업데이트 확인**을 선택합니다.
 
-프로그램을 종료하려면 **파일 → 완전히 종료**를 선택합니다.
+프로그램을 완전히 종료하려면 **파일 → 완전히 종료**(`Ctrl + Q`)를 선택합니다.
 
 </details>
 
@@ -127,4 +128,4 @@ Windows에서 Visual Studio C++ Build Tools와 Windows SDK를 설치한 뒤 프�
 | 명령 | 생성 파일 |
 | --- | --- |
 | `build.bat` | `SuperFind.exe`, `sf.exe` |
-| `build_installer.bat` | 실행 파일과 설치 프로그램 `dist\SuperFind-Setup-1.3.0-x64.exe` |
+| `build_installer.bat` | 실행 파일과 설치 프로그램 `dist\SuperFind-Setup-1.4.0-x64.exe` |

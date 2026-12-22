@@ -49,7 +49,7 @@ echo [6/7] Packing release binaries into LZMS solid payload...
 build\pack_payload.exe build\payload.bin "SuperFind.exe=SuperFind.exe" "sf.exe=sf.exe" "Uninstall.exe=build\Uninstall.exe" "README.md=README.md"
 if errorlevel 1 exit /b 1
 
-set "APP_VER=1.3.0"
+set "APP_VER=1.4.0"
 echo [7/7] Compiling standalone installer (dist\SuperFind-Setup-%APP_VER%-x64.exe)...
 rc.exe /nologo /c65001 /fo build\setup.res installer\setup.rc
 if errorlevel 1 exit /b 1
