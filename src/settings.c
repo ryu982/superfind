@@ -200,7 +200,8 @@ bool settings_query_autostart(void) {
     }
     wchar_t reg_exe[MAX_PATH] = {0};
     if (!extract_run_exe_path(val, reg_exe, SW_ARRAY_LEN(reg_exe))) return false;
-    return GetFileAttributesW(reg_exe) != INVALID_FILE_ATTRIBUTES;
+    DWORD attr = GetFileAttributesW(reg_exe);
+    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
 }
 
 bool settings_apply_autostart(bool enable, bool start_minimized) {
@@ -243,18 +244,32 @@ bool settings_ensure_autostart_synced(bool enable, bool start_minimized) {
 
     HKEY hKey = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_SUBKEY, 0, KEY_QUERY_VALUE, &hKey) == ERROR_SUCCESS) {
+        /* Check if legacy SearchWin Run entry lingers alongside a valid SuperFind entry */
+        bool has_legacy = (RegQueryValueExW(hKey, L"SearchWin", NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+
         wchar_t val[MAX_PATH + 64] = {0};
         DWORD type = 0, cb = sizeof(val) - sizeof(wchar_t);
         LSTATUS st = RegQueryValueExW(hKey, RUN_REG_VALUE, NULL, &type, (LPBYTE)val, &cb);
         RegCloseKey(hKey);
+
+        if (has_legacy) {
+            HKEY hDel = NULL;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_SUBKEY, 0, KEY_SET_VALUE, &hDel) == ERROR_SUCCESS) {
+                RegDeleteValueW(hDel, L"SearchWin");
+                RegCloseKey(hDel);
+            }
+        }
+
         if (st == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && val[0]) {
             wchar_t reg_exe[MAX_PATH] = {0};
             bool has_tray = sw_wcs_icontains(val, L"--tray");
-            if (extract_run_exe_path(val, reg_exe, SW_ARRAY_LEN(reg_exe)) &&
-                GetFileAttributesW(reg_exe) != INVALID_FILE_ATTRIBUTES &&
-                has_tray == start_minimized) {
-                /* Existing Run entry already points to a valid SuperFind.exe with matching tray mode */
-                return true;
+            if (extract_run_exe_path(val, reg_exe, SW_ARRAY_LEN(reg_exe))) {
+                DWORD attr = GetFileAttributesW(reg_exe);
+                if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY) &&
+                    has_tray == start_minimized) {
+                    /* Existing Run entry already points to a valid SuperFind.exe with matching tray mode */
+                    return true;
+                }
             }
         }
     }

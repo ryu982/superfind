@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.5.0/SuperFind-Setup-1.5.0-x64.exe"><strong>↓ Windows x64 설치 파일</strong></a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.5.0/SuperFind.exe">무설치 실행 파일</a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/download/v1.5.0/sf.exe">명령줄 도구</a>　·　
-  <a href="https://github.com/ryu982/superfind/releases/tag/v1.5.0">v1.5.0 릴리스 노트</a>
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.5.1/SuperFind-Setup-1.5.1-x64.exe"><strong>↓ Windows x64 설치 파일</strong></a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.5.1/SuperFind.exe">무설치 실행 파일</a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/download/v1.5.1/sf.exe">명령줄 도구</a>　·　
+  <a href="https://github.com/ryu982/superfind/releases/tag/v1.5.1">v1.5.1 릴리스 노트</a>
 </p>
 
 ---
@@ -128,4 +128,4 @@ Windows에서 Visual Studio C++ Build Tools와 Windows SDK를 설치한 뒤 프�
 | 명령 | 생성 파일 |
 | --- | --- |
 | `build.bat` | `SuperFind.exe`, `sf.exe` |
-| `build_installer.bat` | 실행 파일과 설치 프로그램 `dist\SuperFind-Setup-1.5.0-x64.exe` |
+| `build_installer.bat` | 실행 파일과 설치 프로그램 `dist\SuperFind-Setup-1.5.1-x64.exe` |

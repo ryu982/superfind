@@ -52,6 +52,7 @@ typedef struct SetupUi {
     InstallOpts opts;
     bool        installed;
     bool        isUpgrade;
+    bool        isUpdatePatch;
     bool        lastLockError;
     wchar_t     prevVersion[32];
     wchar_t     installedExe[MAX_PATH];
@@ -67,6 +68,59 @@ static void ui_set_progress(int pct, const wchar_t *text) {
     if (g_su.progress) SendMessageW(g_su.progress, PBM_SETPOS, (WPARAM)pct, 0);
     if (g_su.lblStatus && text) SetWindowTextW(g_su.lblStatus, text);
     if (g_su.hwnd) UpdateWindow(g_su.hwnd);
+}
+
+static bool get_user_settings_ini_path(wchar_t *out_ini, size_t cap, wchar_t *out_dir, size_t dir_cap) {
+    wchar_t local_app[MAX_PATH] = {0};
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, local_app)) || !local_app[0]) {
+        return false;
+    }
+    if (out_dir && dir_cap > 0) {
+        _snwprintf(out_dir, dir_cap, L"%s\\SuperFind", local_app);
+        out_dir[dir_cap - 1] = L'\0';
+    }
+    if (out_ini && cap > 0) {
+        _snwprintf(out_ini, cap, L"%s\\SuperFind\\settings.ini", local_app);
+        out_ini[cap - 1] = L'\0';
+    }
+    return true;
+}
+
+static void read_user_autostart_prefs(bool *out_start_with_windows, bool *out_start_minimized) {
+    if (out_start_with_windows) *out_start_with_windows = true;
+    if (out_start_minimized)    *out_start_minimized    = true;
+    wchar_t ini_path[MAX_PATH + 48] = {0};
+    if (get_user_settings_ini_path(ini_path, SW_ARRAY_LEN(ini_path), NULL, 0) &&
+        GetFileAttributesW(ini_path) != INVALID_FILE_ATTRIBUTES) {
+        if (out_start_with_windows) {
+            *out_start_with_windows = GetPrivateProfileIntW(L"General", L"StartWithWindows", 1, ini_path) != 0;
+        }
+        if (out_start_minimized) {
+            *out_start_minimized = GetPrivateProfileIntW(L"General", L"StartMinimized", 1, ini_path) != 0;
+        }
+    }
+}
+
+static void sync_user_settings_autostart(bool enable) {
+    wchar_t dir_path[MAX_PATH + 32] = {0};
+    wchar_t ini_path[MAX_PATH + 48] = {0};
+    if (!get_user_settings_ini_path(ini_path, SW_ARRAY_LEN(ini_path), dir_path, SW_ARRAY_LEN(dir_path))) {
+        return;
+    }
+    if (GetFileAttributesW(ini_path) != INVALID_FILE_ATTRIBUTES) {
+        WritePrivateProfileStringW(L"General", L"StartWithWindows", enable ? L"1" : L"0", ini_path);
+    } else if (!enable) {
+        /* Fresh install with autostart explicitly unchecked: persist StartWithWindows=0 so first launch honors it */
+        SHCreateDirectoryExW(NULL, dir_path, NULL);
+        FILE *fp = _wfopen(ini_path, L"wb");
+        if (fp) {
+            static const unsigned short bom = 0xFEFF;
+            static const wchar_t content[] = L"[General]\r\nStartWithWindows=0\r\n";
+            fwrite(&bom, sizeof(bom), 1, fp);
+            fwrite(content, sizeof(wchar_t), wcslen(content), fp);
+            fclose(fp);
+        }
+    }
 }
 
 static bool write_reg_sz(HKEY hKey, const wchar_t *name, const wchar_t *val) {
@@ -299,22 +353,18 @@ static bool perform_install(const InstallOpts *opts, wchar_t *err_msg, size_t er
         sw_modify_user_path(dir, true);
     }
 
-    if (opts->enable_autostart) {
-        sw_set_autostart_reg(exe_path, true);
-    } else if (g_su.isUpgrade) {
-        /* During /UPDATE patch, sync HKCU\Run if user has StartWithWindows=1 (default) in settings.ini */
-        wchar_t local_app[MAX_PATH] = {0};
+    if (g_su.isUpdatePatch) {
+        /* During /UPDATE binary patch, preserve user's StartWithWindows & StartMinimized preferences from settings.ini */
         bool want_auto = true;
-        if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, local_app)) && local_app[0]) {
-            wchar_t ini_path[MAX_PATH + 48];
-            _snwprintf(ini_path, SW_ARRAY_LEN(ini_path), L"%s\\SuperFind\\settings.ini", local_app);
-            if (GetFileAttributesW(ini_path) != INVALID_FILE_ATTRIBUTES) {
-                want_auto = GetPrivateProfileIntW(L"General", L"StartWithWindows", 1, ini_path) != 0;
-            }
-        }
-        if (want_auto) {
-            sw_set_autostart_reg(exe_path, true);
-        }
+        bool want_min  = true;
+        read_user_autostart_prefs(&want_auto, &want_min);
+        sw_set_autostart_reg_ex(exe_path, want_auto, want_min);
+    } else {
+        /* Interactive or regular install/upgrade: strictly honor the installer's autostart option and sync settings.ini */
+        bool want_min = true;
+        read_user_autostart_prefs(NULL, &want_min);
+        sw_set_autostart_reg_ex(exe_path, opts->enable_autostart, want_min);
+        sync_user_settings_autostart(opts->enable_autostart);
     }
 
     register_uninstall_entry(dir, hdr->total_raw_size);
@@ -388,6 +438,9 @@ static void parse_cmdline(const wchar_t *cmd, InstallOpts *opts) {
     opts->create_desktop    = true;
     opts->add_to_path       = true;
     opts->enable_autostart  = true;
+    if (g_su.isUpgrade) {
+        read_user_autostart_prefs(&opts->enable_autostart, NULL);
+    }
     opts->launch_after      = true;
     opts->launch_in_tray    = false;
     opts->silent            = false;
@@ -398,6 +451,7 @@ static void parse_cmdline(const wchar_t *cmd, InstallOpts *opts) {
     if (sw_wcs_has_flag(cmd, L"/UPDATE")) {
         /* Binary-only patch: preserve user's existing shortcuts, PATH & auto-start choices */
         g_su.isUpgrade          = true;
+        g_su.isUpdatePatch      = true;
         opts->create_start_menu = false;
         opts->create_desktop    = false;
         opts->add_to_path       = false;

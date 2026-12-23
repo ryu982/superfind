@@ -131,15 +131,22 @@ static inline bool sw_create_shortcut(
     return ok;
 }
 
-static inline bool sw_set_autostart_reg(const wchar_t *exe_path, bool enable) {
+static inline bool sw_set_autostart_reg_ex(const wchar_t *exe_path, bool enable, bool start_minimized) {
     HKEY hKey = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, SW_RUN_REG_KEY, 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
         return false;
     }
+    /* Clean up any legacy SearchWin startup entry so it never duplicates/conflicts */
+    RegDeleteValueW(hKey, L"SearchWin");
+
     LSTATUS st;
     if (enable && exe_path && exe_path[0]) {
         wchar_t cmd[MAX_PATH + 32];
-        _snwprintf(cmd, SW_ARRAY_LEN(cmd), L"\"%s\" --tray", exe_path);
+        if (start_minimized) {
+            _snwprintf(cmd, SW_ARRAY_LEN(cmd), L"\"%s\" --tray", exe_path);
+        } else {
+            _snwprintf(cmd, SW_ARRAY_LEN(cmd), L"\"%s\"", exe_path);
+        }
         DWORD bytes = (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t));
         st = RegSetValueExW(hKey, SW_RUN_REG_VAL, 0, REG_SZ, (const BYTE *)cmd, bytes);
     } else {
@@ -148,6 +155,10 @@ static inline bool sw_set_autostart_reg(const wchar_t *exe_path, bool enable) {
     }
     RegCloseKey(hKey);
     return st == ERROR_SUCCESS;
+}
+
+static inline bool sw_set_autostart_reg(const wchar_t *exe_path, bool enable) {
+    return sw_set_autostart_reg_ex(exe_path, enable, true);
 }
 
 static inline bool sw_modify_user_path(const wchar_t *dir_in, bool add) {

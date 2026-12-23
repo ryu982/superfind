@@ -3,12 +3,12 @@
 
 #define SF_VERSION_MAJOR        1
 #define SF_VERSION_MINOR        5
-#define SF_VERSION_PATCH        0
-#define SF_VERSION_QUAD         1,5,0,0
-#define SF_VERSION_STR_A        "1.5.0"
-#define SF_VERSION_STR_W        L"1.5.0"
-#define SF_VERSION_FILE_STR_A   "1.5.0.0"
-#define SF_SETUP_FILENAME_A     "SuperFind-Setup-1.5.0-x64.exe"
+#define SF_VERSION_PATCH        1
+#define SF_VERSION_QUAD         1,5,1,0
+#define SF_VERSION_STR_A        "1.5.1"
+#define SF_VERSION_STR_W        L"1.5.1"
+#define SF_VERSION_FILE_STR_A   "1.5.1.0"
+#define SF_SETUP_FILENAME_A     "SuperFind-Setup-1.5.1-x64.exe"
 
 #define SF_GITHUB_OWNER_W       L"ryu982"
 #define SF_GITHUB_REPO_W        L"superfind"

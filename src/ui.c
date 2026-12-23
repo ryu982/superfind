@@ -174,6 +174,8 @@ typedef struct AppState {
     bool            hotkeyRegistered;
     HHOOK           hLowLevelKeyHook;
     bool            llHotkeyHeld;
+    DWORD           llHotkeyLastTick;
+    bool            endingSession;
     bool            settingsOpen;
     bool            comInitialized;
     UINT            livePulseMs;
@@ -492,16 +494,24 @@ static void update_status_bar(AppState *app) {
         wcscpy(part1, L"드라이브 및 색인 준비 중...");
     }
 
-    wchar_t hk_label[64] = {0};
-    if (app->settings.hotkey_enabled && app->settings.hotkey_vk != 0) {
-        settings_format_hotkey(app->settings.hotkey_mods, app->settings.hotkey_vk, hk_label, SW_ARRAY_LEN(hk_label));
-    } else {
+    wchar_t hk_label[80] = {0};
+    if (!app->settings.hotkey_enabled || app->settings.hotkey_vk == 0) {
         wcscpy(hk_label, L"단축키 꺼짐");
+    } else {
+        wchar_t raw_hk[64] = {0};
+        settings_format_hotkey(app->settings.hotkey_mods, app->settings.hotkey_vk, raw_hk, SW_ARRAY_LEN(raw_hk));
+        if (app->hotkeyRegistered) {
+            wcsncpy(hk_label, raw_hk, SW_ARRAY_LEN(hk_label) - 1);
+        } else if (app->hLowLevelKeyHook) {
+            _snwprintf(hk_label, SW_ARRAY_LEN(hk_label), L"%s (후크)", raw_hk);
+        } else {
+            wcscpy(hk_label, L"단축키 충돌");
+        }
     }
 
     _snwprintf(part2, SW_ARRAY_LEN(part2), L"%s · %s",
                sw_is_elevated() ? L"MFT+분산크롤러" : L"저부하 분산모드",
-               app->hotkeyRegistered ? hk_label : (app->settings.hotkey_enabled ? L"단축키 충돌" : L"단축키 꺼짐"));
+               hk_label);
 
     SendMessageW(app->hwndStatus, SB_SETTEXTW, 0, (LPARAM)part0);
     SendMessageW(app->hwndStatus, SB_SETTEXTW, 1, (LPARAM)part1);
@@ -1491,7 +1501,11 @@ static LRESULT CALLBACK lowlevel_hotkey_proc(int nCode, WPARAM wParam, LPARAM lP
         const KBDLLHOOKSTRUCT *kbd = (const KBDLLHOOKSTRUCT *)lParam;
         if (kbd && kbd->vkCode == g_app.settings.hotkey_vk) {
             if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
-                g_app.llHotkeyHeld = false;
+                if (g_app.llHotkeyHeld) {
+                    g_app.llHotkeyHeld = false;
+                    g_app.llHotkeyLastTick = 0;
+                    return 1;
+                }
             } else if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
                 UINT mods = 0;
                 if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
@@ -1499,6 +1513,11 @@ static LRESULT CALLBACK lowlevel_hotkey_proc(int nCode, WPARAM wParam, LPARAM lP
                 if (GetAsyncKeyState(VK_MENU)    & 0x8000) mods |= MOD_ALT;
                 if ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) mods |= MOD_WIN;
                 if (mods == g_app.settings.hotkey_mods) {
+                    /* Self-heal if a previous KEYUP was missed over a UAC/elevated window */
+                    if (g_app.llHotkeyHeld && (DWORD)(kbd->time - g_app.llHotkeyLastTick) > 1200u) {
+                        g_app.llHotkeyHeld = false;
+                    }
+                    g_app.llHotkeyLastTick = kbd->time;
                     if (!g_app.llHotkeyHeld) {
                         g_app.llHotkeyHeld = true;
                         PostMessageW(g_app.hwndMain, WM_HOTKEY, HOTKEY_ID_GLOBAL, 0);
@@ -1517,6 +1536,7 @@ static void uninstall_ll_hotkey_hook(AppState *app) {
         app->hLowLevelKeyHook = NULL;
     }
     app->llHotkeyHeld = false;
+    app->llHotkeyLastTick = 0;
 }
 
 static void apply_global_hotkey(AppState *app, bool warn_on_fail) {
@@ -1578,15 +1598,7 @@ static void sync_menu_checkmarks(AppState *app) {
 static bool on_settings_applied(const AppSettings *new_s, bool index_changed, void *userdata) {
     AppState *app = (AppState *)userdata;
 
-    /* Verify new hotkey availability (RegisterHotKey or WH_KEYBOARD_LL fallback) */
-    if (new_s->hotkey_enabled && new_s->hotkey_vk != 0) {
-        BOOL ok = RegisterHotKey(app->hwndMain, HOTKEY_ID_GLOBAL, new_s->hotkey_mods | MOD_NOREPEAT, new_s->hotkey_vk);
-        if (ok) {
-            /* Keep unregistered while Settings dialog remains open so HotkeyBox can capture cleanly */
-            UnregisterHotKey(app->hwndMain, HOTKEY_ID_GLOBAL);
-        }
-    }
-
+    /* Hotkey activation (RegisterHotKey + WH_KEYBOARD_LL fallback) happens when the Settings dialog closes */
     bool hidden_changed  = (app->settings.show_hidden_files != new_s->show_hidden_files);
     bool watcher_changed = (app->settings.watch_realtime    != new_s->watch_realtime);
     bool autostart_diff  = (app->settings.start_with_windows != new_s->start_with_windows) ||
@@ -1645,6 +1657,7 @@ static void action_open_settings(AppState *app) {
 
     /* Temporarily suspend global hotkey & fallback hook so user can freely press current hotkey inside capture box */
     UnregisterHotKey(app->hwndMain, HOTKEY_ID_GLOBAL);
+    app->hotkeyRegistered = false;
     uninstall_ll_hotkey_hook(app);
 
     UINT eff_dpi = (UINT)MulDiv((int)(app->dpi ? app->dpi : 96), ui_zoom_pct(), 100);
@@ -2523,8 +2536,8 @@ static void layout_main_window(AppState *app) {
     int status_h = rcStatus.bottom - rcStatus.top;
 
     int parts[3];
-    parts[0] = (int)(cw * 0.48);
-    parts[1] = (int)(cw * 0.80);
+    parts[0] = (int)(cw * 0.46);
+    parts[1] = (int)(cw * 0.76);
     parts[2] = -1;
     SendMessageW(app->hwndStatus, SB_SETPARTS, 3, (LPARAM)parts);
 
@@ -2862,6 +2875,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_CREATE: {
             app->hwndMain = hwnd;
             app->msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+            if (app->msgTaskbarCreated != 0) {
+                /* Allow TaskbarCreated from non-elevated explorer.exe even when SuperFind runs elevated (MFT mode) */
+                ChangeWindowMessageFilterEx(hwnd, app->msgTaskbarCreated, MSGFLT_ALLOW, NULL);
+            }
 
             /* 1. Register global hotkey & start background indexer FIRST for minimum cold-boot latency! */
             app->optVirtualOnly = app->settings.default_virtual_only;
@@ -3523,8 +3540,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     if (ok) {
                         app->hotkeyRegistered = true;
                         uninstall_ll_hotkey_hook(app);
+                        update_status_bar(app);
                     } else if (!app->hLowLevelKeyHook) {
                         app->hLowLevelKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, lowlevel_hotkey_proc, app->hInst, 0);
+                        if (app->hLowLevelKeyHook) {
+                            update_status_bar(app);
+                        }
                     }
                 }
                 return 0;
@@ -3782,6 +3803,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_ENDSESSION:
             if (wParam) {
+                app->endingSession = true;
                 DestroyWindow(hwnd);
             }
             return 0;
@@ -3798,8 +3820,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_DESTROY: {
             /* If user explicitly exits (Ctrl+Q / Close / Exit) while a verified update is staged,
-             * immediately stop IPC and launch topmost native progress helper (no relaunch unless re-clicked!) */
-            if (!app->silentPatchLaunched && load_staged_from_disk_if_needed(app)) {
+             * immediately stop IPC and launch topmost native progress helper (skip during OS shutdown!) */
+            if (!app->endingSession && !app->silentPatchLaunched && load_staged_from_disk_if_needed(app)) {
                 apply_staged_update_via_helper(app, false, true, true);
             }
             ipc_stop_server(app);
